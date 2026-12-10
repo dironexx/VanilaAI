@@ -10,6 +10,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashSet;
@@ -31,6 +32,7 @@ final class CloudflareClient {
     static final Map<String, String> SPECIAL_REPLIES = Map.of(
         "INTERNAL", "answers.internal",
         "NO_FILE_ACCESS", "answers.no-file-access",
+        "REFUSED", "answers.refused",
         "OFF_TOPIC", "answers.off-topic",
         "ABOUT_BOT", "answers.about-bot",
         "CLARIFY", "answers.clarify",
@@ -40,10 +42,10 @@ final class CloudflareClient {
         "NO_INFO", "answers.no-info"
     );
     private static final Pattern PLACEHOLDERS = Pattern.compile(
-        Pattern.quote(PluginConfig.FAQ_PLACEHOLDER) + "|" + Pattern.quote(PluginConfig.CONVERSATION_PLACEHOLDER));
+        Pattern.quote(PluginConfig.FAQ_PLACEHOLDER) + "|" + Pattern.quote(PluginConfig.CONVERSATION_PLACEHOLDER)
+            + "|" + Pattern.quote(PluginConfig.CONTEXT_PLACEHOLDER));
     // В Workers AI 3040 — занятость модели, а 3036 — общая квота аккаунта.
-    private static final Set<Integer> ACCOUNT_ERRORS = Set.of(3023, 3036);
-    private static final Set<Integer> MODEL_ERRORS = Set.of(3008, 3040, 3041, 5007, 5016, 5018, 5028, 5035);
+    private static final Set<Integer> MODEL_ERRORS = Set.of(3040, 3041, 5007, 5016, 5018, 5028, 5035);
     private static final long BACKUP_PAUSE = TimeUnit.SECONDS.toNanos(30);
     private final HttpClient client;
     private final ConcurrentMap<String, Long> pausedBackups = new ConcurrentHashMap<>();
@@ -58,33 +60,33 @@ final class CloudflareClient {
 
     CompletableFuture<Selection> choose(PluginConfig.Cloudflare config, String prompt, String question,
                                         List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue,
-                                        BooleanSupplier canContinue) {
+                                        JsonObject playerContext, BooleanSupplier canContinue) {
         long start = System.nanoTime();
         long totalBudget = TimeUnit.SECONDS.toNanos(config.timeoutSeconds());
         List<PluginConfig.Model> backups = config.fallback().models();
         long primaryBudget = nextBackup(backups) == null ? totalBudget : Math.min(
             TimeUnit.SECONDS.toNanos(config.fallback().primaryTimeoutSeconds()), totalBudget * 3 / 4);
-        JsonArray messages = messages(prompt, question, candidates, dialogue);
+        JsonArray messages = messages(prompt, question, candidates, dialogue, playerContext);
         Set<String> allowed = candidates.stream().map(Faq.Entry::id).collect(Collectors.toUnmodifiableSet());
         CompletableFuture<Selection> selection = request(config, config.model(), messages, allowed, primaryBudget)
             .thenCompose(primary -> {
                 if (!primary.canFallback() || !canContinue.getAsBoolean()) {
-                    return CompletableFuture.completedFuture(primary.selected(false));
+                    return CompletableFuture.completedFuture(primary.selected(false, null));
                 }
                 PluginConfig.Model backup = nextBackup(backups);
                 long remaining = totalBudget - (System.nanoTime() - start);
                 if (backup == null || remaining <= 0) {
-                    return CompletableFuture.completedFuture(primary.selected(false));
+                    return CompletableFuture.completedFuture(primary.selected(false, null));
                 }
                 return request(config, backup, messages, allowed, remaining).thenApply(retry -> {
                     if (retry.canFallback() && canContinue.getAsBoolean()) {
                         pausedBackups.put(backup.id(), System.nanoTime());
                     }
-                    return retry.selected(true);
+                    return retry.selected(true, primary.failure());
                 });
             });
         long remaining = Math.max(1, totalBudget - (System.nanoTime() - start));
-        return selection.completeOnTimeout(new Selection(null, false, true), remaining, TimeUnit.NANOSECONDS);
+        return selection.completeOnTimeout(new Selection(null, false, Failure.TIMEOUT, null), remaining, TimeUnit.NANOSECONDS);
     }
 
     private PluginConfig.Model nextBackup(List<PluginConfig.Model> backups) {
@@ -110,8 +112,10 @@ final class CloudflareClient {
             .handle((response, error) -> {
                 if (error != null) {
                     Throwable cause = error instanceof CompletionException ? error.getCause() : error;
-                    return new Attempt(null, cause instanceof IOException || cause instanceof TimeoutException
-                        ? Failure.MODEL_UNAVAILABLE : Failure.UNAVAILABLE);
+                    if (cause instanceof HttpTimeoutException || cause instanceof TimeoutException) {
+                        return new Attempt(null, Failure.TIMEOUT);
+                    }
+                    return new Attempt(null, cause instanceof IOException ? Failure.MODEL_UNAVAILABLE : Failure.UNAVAILABLE);
                 }
                 Failure failure = responseFailure(response.statusCode(), response.body());
                 if (failure != null) {
@@ -124,10 +128,16 @@ final class CloudflareClient {
 
     private static Failure responseFailure(int status, String body) {
         Set<Integer> codes = errorCodes(body);
-        if (status == 401 || codes.stream().anyMatch(ACCOUNT_ERRORS::contains)) {
+        if (codes.contains(3036)) {
+            return Failure.QUOTA;
+        }
+        if (status == 401 || codes.contains(3023)) {
             return Failure.UNAVAILABLE;
         }
-        if (status == 408 || status >= 500 || codes.stream().anyMatch(MODEL_ERRORS::contains)) {
+        if (status == 408 || status == 504 || codes.contains(3008)) {
+            return Failure.TIMEOUT;
+        }
+        if (status >= 500 || codes.stream().anyMatch(MODEL_ERRORS::contains)) {
             return Failure.MODEL_UNAVAILABLE;
         }
         return status >= 200 && status < 300 ? null : Failure.UNAVAILABLE;
@@ -164,7 +174,7 @@ final class CloudflareClient {
     }
 
     static JsonArray messages(String prompt, String question, List<Faq.Entry> candidates,
-                              ConversationHistory.Dialogue dialogue) {
+                              ConversationHistory.Dialogue dialogue, JsonObject playerContext) {
         JsonArray cards = new JsonArray();
         for (Faq.Entry candidate : candidates) {
             JsonObject card = new JsonObject();
@@ -189,8 +199,11 @@ final class CloudflareClient {
                 previous.add(item);
             }
         }
-        String system = PLACEHOLDERS.matcher(prompt).replaceAll(match -> Matcher.quoteReplacement(
-            match.group().equals(PluginConfig.FAQ_PLACEHOLDER) ? cards.toString() : previous.toString()));
+        String system = PLACEHOLDERS.matcher(prompt).replaceAll(match -> Matcher.quoteReplacement(switch (match.group()) {
+            case PluginConfig.FAQ_PLACEHOLDER -> cards.toString();
+            case PluginConfig.CONVERSATION_PLACEHOLDER -> previous.toString();
+            default -> playerContext.toString();
+        }));
         JsonArray messages = new JsonArray();
         messages.add(message("system", system));
         messages.add(message("user", question));
@@ -245,10 +258,18 @@ final class CloudflareClient {
                 return null;
             }
             JsonObject choice = object(choices.getAsJsonArray().get(0));
-            if (choice == null || !"stop".equals(string(choice.get("finish_reason")))) {
+            if (choice == null) {
                 return null;
             }
+            String finish = string(choice.get("finish_reason"));
             JsonObject message = object(choice.get("message"));
+            String refusal = message == null ? null : string(message.get("refusal"));
+            if ("content_filter".equals(finish) || refusal != null && !refusal.isBlank()) {
+                return "REFUSED";
+            }
+            if (!"stop".equals(finish)) {
+                return null;
+            }
             String text = message == null ? null : string(message.get("content"));
             if (text == null) {
                 return null;
@@ -277,20 +298,39 @@ final class CloudflareClient {
         pausedBackups.clear();
     }
 
-    record Selection(String id, boolean fallback, boolean unavailable) {
+    record Selection(String id, boolean fallback, Failure failure, Failure primaryFailure) {
+        boolean unavailable() {
+            return failure != null && failure != Failure.INVALID_REPLY;
+        }
+
+        Failure diagnosticFailure() {
+            return failure != null ? failure : primaryFailure;
+        }
     }
 
-    private enum Failure {
-        INVALID_REPLY, MODEL_UNAVAILABLE, UNAVAILABLE
+    enum Failure {
+        INVALID_REPLY("admin.test-failure-id"), TIMEOUT("admin.test-failure-timeout"),
+        QUOTA("admin.test-failure-quota"), MODEL_UNAVAILABLE("admin.test-failure-unavailable"),
+        UNAVAILABLE("admin.test-failure-unavailable");
+
+        private final String messageKey;
+
+        Failure(String messageKey) {
+            this.messageKey = messageKey;
+        }
+
+        String messageKey() {
+            return messageKey;
+        }
     }
 
     private record Attempt(String id, Failure failure) {
         boolean canFallback() {
-            return failure == Failure.INVALID_REPLY || failure == Failure.MODEL_UNAVAILABLE;
+            return failure == Failure.INVALID_REPLY || failure == Failure.MODEL_UNAVAILABLE || failure == Failure.TIMEOUT;
         }
 
-        Selection selected(boolean fallback) {
-            return new Selection(id, fallback, failure != null && failure != Failure.INVALID_REPLY);
+        Selection selected(boolean fallback, Failure primaryFailure) {
+            return new Selection(id, fallback, failure, primaryFailure);
         }
     }
 }

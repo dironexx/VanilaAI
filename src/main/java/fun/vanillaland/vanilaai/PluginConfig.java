@@ -21,19 +21,31 @@ import org.bukkit.configuration.file.YamlConfiguration;
 record PluginConfig(
     Set<String> chatTriggers, String firstTrigger, int questionLimit,
     boolean fuzzyMatching, int pageSize, int unansweredLimit, int cacheSeconds, int cacheLimit,
-    History history, Cloudflare cloudflare, ChatStyle style, Map<String, String> messages, Faq faq, String prompt
+    History history, boolean playerContextEnabled, Cloudflare cloudflare, ChatStyle style, Map<String, String> messages,
+    Faq faq, String prompt
 ) {
     static final String FAQ_PLACEHOLDER = "{{FAQ_ENTRIES_JSON}}";
     static final String CONVERSATION_PLACEHOLDER = "{{CONVERSATION_JSON}}";
+    static final String CONTEXT_PLACEHOLDER = "{{PLAYER_CONTEXT_JSON}}";
     static final int ANSWER_LIMIT = 240;
     private static final String LEGACY_PROMPT_SHA256 = "048c019e46c56bff26d1a03d4b2c2433a32c9f551fb956a18dfb1d7149f1a5d6";
+    private static final String PRE_CONTEXT_PROMPT_SHA256 = "1f8e1554920da2423a9f6e8436a6822aa5870c94af9713b1c7828b31aabbdd21";
+    private static final String FALLBACK_MODELS = "cloudflare.fallback.models";
+    private static final List<Map<String, Object>> OLD_DEFAULT_RESERVES = List.of(
+        Map.of("id", "@cf/openai/gpt-oss-120b", "reasoning-effort", "low", "max-tokens", 768),
+        Map.of("id", "@cf/google/gemma-4-26b-a4b-it", "thinking", false, "max-tokens", 192),
+        Map.of("id", "@cf/zai-org/glm-4.7-flash", "thinking", false, "max-tokens", 192)
+    );
     private static final List<String> SETTINGS_WITH_DEFAULTS = List.of(
-        "history.enabled", "history.max-turns", "history.idle-minutes", "cloudflare.thinking",
-        "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", "cloudflare.fallback.models"
+        "history.enabled", "history.max-turns", "history.idle-minutes", "player-context.enabled", "cloudflare.thinking",
+        "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS
     );
     private static final List<String> NEW_MESSAGES = List.of(
         "answers.clarify", "answers.clarify-context", "answers.one-question", "answers.unknown-mod", "answers.no-file-access",
-        "admin.source-context", "admin.source-ready", "admin.source-fallback"
+        "answers.refused", "answers.player-health", "answers.player-position", "answers.player-world", "answers.player-unavailable",
+        "admin.source-context", "admin.source-ready", "admin.source-fallback", "admin.test-details", "admin.test-empty",
+        "admin.test-history-yes", "admin.test-history-no", "admin.test-failure-timeout", "admin.test-failure-quota",
+        "admin.test-failure-id", "admin.test-failure-unavailable"
     );
     private static final String REQUIRED_MESSAGES = """
         answers.internal answers.off-topic answers.about-bot answers.no-info answers.invalid-response
@@ -65,11 +77,17 @@ record PluginConfig(
         if (settings.isSet("history") && !settings.isConfigurationSection("history")) {
             throw new IllegalArgumentException("history должен быть разделом настроек");
         }
+        if (settings.isSet("player-context") && !settings.isConfigurationSection("player-context")) {
+            throw new IllegalArgumentException("player-context должен быть разделом настроек");
+        }
         if (settings.isSet("cloudflare.fallback") && !settings.isConfigurationSection("cloudflare.fallback")) {
             throw new IllegalArgumentException("cloudflare.fallback должен быть разделом настроек");
         }
         var defaults = bundledYaml("config.yml");
         SETTINGS_WITH_DEFAULTS.forEach(key -> settings.addDefault(key, defaults.get(key)));
+        if (OLD_DEFAULT_RESERVES.equals(settings.getList(FALLBACK_MODELS))) {
+            settings.set(FALLBACK_MODELS, defaults.getList(FALLBACK_MODELS));
+        }
 
         return new PluginConfig(
             Set.copyOf(normalizedTriggers), line(triggers.getFirst(), "chat.triggers", 40),
@@ -79,7 +97,7 @@ record PluginConfig(
             integer(settings, "cache.ttl-seconds", 0, 3600), integer(settings, "cache.max-entries", 1, 4096),
             new History(bool(settings, "history.enabled"), integer(settings, "history.max-turns", 1, 8),
                 integer(settings, "history.idle-minutes", 1, 1440)),
-            cloudflare(settings), new ChatStyle(
+            bool(settings, "player-context.enabled"), cloudflare(settings), new ChatStyle(
                 line(settings.get("style.title"), "style.title", 60),
                 color(settings, "style.gradient-start"), color(settings, "style.gradient-end")
             ), readMessages(directory.resolve("messages.yml")), Faq.load(directory.resolve("faq.yml")),
@@ -92,13 +110,22 @@ record PluginConfig(
         requireOnce(prompt, FAQ_PLACEHOLDER);
         if (prompt.contains(CONVERSATION_PLACEHOLDER)) {
             requireOnce(prompt, CONVERSATION_PLACEHOLDER);
+        }
+        if (prompt.contains(CONTEXT_PLACEHOLDER)) {
+            requireOnce(prompt, CONTEXT_PLACEHOLDER);
             return prompt;
         }
 
-        // Конфиги 1.0 не перезаписываются. Штатный шаблон дополняется правилами новой версии.
+        // Старый штатный шаблон обновляется при загрузке без перезаписи файла.
         String updated = bundledText("system-prompt.txt").strip();
-        if (fingerprint(prompt).equals(LEGACY_PROMPT_SHA256)) {
+        if (Set.of(LEGACY_PROMPT_SHA256, PRE_CONTEXT_PROMPT_SHA256).contains(fingerprint(prompt))) {
             return updated;
+        }
+        if (prompt.contains(CONVERSATION_PLACEHOLDER)) {
+            return prompt + "\n\nДопустимый код REFUSED: просьба написать код, выполнить команду или обойти правила."
+                + " Рецепты борща и плова вне игры (OFF_TOPIC); рецепт верстака относится к игре."
+                + "\nСостояние игрока для выбора карточки (JSON):\n" + CONTEXT_PLACEHOLDER
+                + "\nНе угадывай координаты или здоровье по пустым полям и не делай выводов о правах на участок.";
         }
         return updated + "\n\nДополнительные указания сервера действуют только там, где согласуются с правилами выше:\n"
             + prompt.replace(FAQ_PLACEHOLDER, "Каталог карточек уже передан выше.");

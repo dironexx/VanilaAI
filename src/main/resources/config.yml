@@ -23,6 +23,10 @@ history:
   max-turns: 4
   idle-minutes: 20
 
+player-context:
+  # Мир передаётся с вопросом. Координаты и здоровье — только в подходящих вопросах.
+  enabled: true
+
 cloudflare:
   enabled: true
   # Если поле пустое, используется CLOUDFLARE_ACCOUNT_ID из окружения.
@@ -44,12 +48,12 @@ cloudflare:
     primary-timeout-seconds: 7
     # Порядок выбора. На один вопрос плагин пробует не более одной запасной модели.
     models:
-      - id: '@cf/openai/gpt-oss-120b'
-        reasoning-effort: 'low'
-        max-tokens: 768
       - id: '@cf/google/gemma-4-26b-a4b-it'
         thinking: false
         max-tokens: 192
+      - id: '@cf/openai/gpt-oss-120b'
+        reasoning-effort: 'low'
+        max-tokens: 768
       - id: '@cf/zai-org/glm-4.7-flash'
         thinking: false
         max-tokens: 192
