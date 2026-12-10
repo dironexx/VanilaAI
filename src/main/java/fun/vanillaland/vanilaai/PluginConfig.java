@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
@@ -26,10 +27,13 @@ record PluginConfig(
     static final String CONVERSATION_PLACEHOLDER = "{{CONVERSATION_JSON}}";
     static final int ANSWER_LIMIT = 240;
     private static final String LEGACY_PROMPT_SHA256 = "048c019e46c56bff26d1a03d4b2c2433a32c9f551fb956a18dfb1d7149f1a5d6";
-    private static final List<String> HISTORY_SETTINGS = List.of("history.enabled", "history.max-turns", "history.idle-minutes");
+    private static final List<String> SETTINGS_WITH_DEFAULTS = List.of(
+        "history.enabled", "history.max-turns", "history.idle-minutes", "cloudflare.thinking",
+        "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", "cloudflare.fallback.models"
+    );
     private static final List<String> NEW_MESSAGES = List.of(
         "answers.clarify", "answers.clarify-context", "answers.one-question", "answers.unknown-mod", "answers.no-file-access",
-        "admin.source-context", "admin.source-ready"
+        "admin.source-context", "admin.source-ready", "admin.source-fallback"
     );
     private static final String REQUIRED_MESSAGES = """
         answers.internal answers.off-topic answers.about-bot answers.no-info answers.invalid-response
@@ -61,8 +65,11 @@ record PluginConfig(
         if (settings.isSet("history") && !settings.isConfigurationSection("history")) {
             throw new IllegalArgumentException("history должен быть разделом настроек");
         }
+        if (settings.isSet("cloudflare.fallback") && !settings.isConfigurationSection("cloudflare.fallback")) {
+            throw new IllegalArgumentException("cloudflare.fallback должен быть разделом настроек");
+        }
         var defaults = bundledYaml("config.yml");
-        HISTORY_SETTINGS.forEach(key -> settings.addDefault(key, defaults.get(key)));
+        SETTINGS_WITH_DEFAULTS.forEach(key -> settings.addDefault(key, defaults.get(key)));
 
         return new PluginConfig(
             Set.copyOf(normalizedTriggers), line(triggers.getFirst(), "chat.triggers", 40),
@@ -142,19 +149,55 @@ record PluginConfig(
         if (!token.matches("[a-zA-Z0-9_-]*")) {
             throw new IllegalArgumentException("cloudflare.api-token содержит недопустимые символы");
         }
-        String effort = line(config.get("cloudflare.reasoning-effort"), "cloudflare.reasoning-effort", 12);
-        if (!Set.of("low", "medium", "high").contains(effort)) {
-            throw new IllegalArgumentException("cloudflare.reasoning-effort: low, medium или high");
-        }
+        var model = new Model(line(config.get("cloudflare.model"), "cloudflare.model", 100),
+            reasoningEffort(config.get("cloudflare.reasoning-effort"), "cloudflare.reasoning-effort"),
+            integer(config, "cloudflare.max-tokens", 64, 2048), bool(config, "cloudflare.thinking"));
         Object temperature = config.get("cloudflare.temperature");
         if (!(temperature instanceof Number number) || !Double.isFinite(number.doubleValue())
             || number.doubleValue() < 0 || number.doubleValue() > 2) {
             throw new IllegalArgumentException("cloudflare.temperature должна быть числом от 0 до 2");
         }
-        return new Cloudflare(enabled, account, token, line(config.get("cloudflare.model"), "cloudflare.model", 100),
-            effort, number.doubleValue(), integer(config, "cloudflare.max-tokens", 64, 2048),
+        return new Cloudflare(enabled, account, token, model, number.doubleValue(),
             integer(config, "cloudflare.max-candidates", 1, 24), integer(config, "cloudflare.timeout-seconds", 1, 60),
-            integer(config, "cloudflare.cooldown-seconds", 5, 300));
+            integer(config, "cloudflare.cooldown-seconds", 5, 300), fallback(config, model));
+    }
+
+    private static Fallback fallback(YamlConfiguration config, Model primary) {
+        boolean enabled = bool(config, "cloudflare.fallback.enabled");
+        int primaryTimeout = integer(config, "cloudflare.fallback.primary-timeout-seconds", 1, 60);
+        List<?> rows = config.getList("cloudflare.fallback.models");
+        if (rows == null) {
+            throw new IllegalArgumentException("cloudflare.fallback.models должен быть списком моделей");
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        List<Model> models = new ArrayList<>();
+        for (Object row : rows) {
+            if (!(row instanceof Map<?, ?> fields)) {
+                throw new IllegalArgumentException("cloudflare.fallback.models: у каждой модели нужен id");
+            }
+            String id = line(fields.get("id"), "cloudflare.fallback.models.id", 100);
+            if (!ids.add(id)) {
+                throw new IllegalArgumentException("cloudflare.fallback.models: повторяющийся id " + id);
+            }
+            String path = "cloudflare.fallback.models (" + id + ").";
+            String effort = fields.containsKey("reasoning-effort")
+                ? reasoningEffort(fields.get("reasoning-effort"), path + "reasoning-effort") : primary.reasoningEffort();
+            int tokens = fields.containsKey("max-tokens")
+                ? integer(fields.get("max-tokens"), path + "max-tokens", 64, 2048) : primary.maxTokens();
+            boolean thinking = fields.containsKey("thinking") && bool(fields.get("thinking"), path + "thinking");
+            if (!id.equals(primary.id())) {
+                models.add(new Model(id, effort, tokens, thinking));
+            }
+        }
+        return new Fallback(primaryTimeout, enabled ? List.copyOf(models) : List.of());
+    }
+
+    private static String reasoningEffort(Object value, String path) {
+        String effort = line(value, path, 12);
+        if (!Set.of("low", "medium", "high").contains(effort)) {
+            throw new IllegalArgumentException(path + ": low, medium или high");
+        }
+        return effort;
     }
 
     private static Map<String, String> readMessages(Path file) throws IOException {
@@ -208,14 +251,22 @@ record PluginConfig(
     }
 
     private static boolean bool(YamlConfiguration config, String path) {
-        if (!(config.get(path) instanceof Boolean flag)) {
+        return bool(config.get(path), path);
+    }
+
+    private static boolean bool(Object value, String path) {
+        if (!(value instanceof Boolean flag)) {
             throw new IllegalArgumentException(path + " должен быть true или false");
         }
         return flag;
     }
 
     private static int integer(YamlConfiguration config, String path, int min, int max) {
-        if (!(config.get(path) instanceof Integer number) || number < min || number > max) {
+        return integer(config.get(path), path, min, max);
+    }
+
+    private static int integer(Object value, String path, int min, int max) {
+        if (!(value instanceof Integer number) || number < min || number > max) {
             throw new IllegalArgumentException(path + ": нужно целое число от " + min + " до " + max);
         }
         return number;
@@ -232,8 +283,17 @@ record PluginConfig(
     record History(boolean enabled, int turns, int idleMinutes) {
     }
 
-    record Cloudflare(boolean enabled, String account, String token, String model, String reasoningEffort,
-                      double temperature, int maxTokens, int candidates, int timeoutSeconds, int cooldownSeconds) {
+    record Model(String id, String reasoningEffort, int maxTokens, boolean thinking) {
+        boolean usesThinkingSwitch() {
+            return id.equals("@cf/google/gemma-4-26b-a4b-it") || id.equals("@cf/zai-org/glm-4.7-flash");
+        }
+    }
+
+    record Fallback(int primaryTimeoutSeconds, List<Model> models) {
+    }
+
+    record Cloudflare(boolean enabled, String account, String token, Model model, double temperature,
+                      int candidates, int timeoutSeconds, int cooldownSeconds, Fallback fallback) {
         boolean available() {
             return enabled && !account.isEmpty() && !token.isEmpty();
         }

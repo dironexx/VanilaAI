@@ -218,14 +218,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var pending = new Pending(sender, current, requester, now, question, dialogue);
         requests.put(requester, new RequestSlot(now, true));
         try {
-            cloudflare.choose(current.cloudflare(), current.prompt(), question.text(), candidates, dialogue)
-                .whenComplete((id, error) -> onServerThread(() -> complete(pending, id, error)));
+            cloudflare.choose(current.cloudflare(), current.prompt(), question.text(), candidates, dialogue,
+                    () -> isEnabled() && config == current)
+                .whenComplete((selection, error) -> onServerThread(() -> complete(pending, selection, error)));
         } catch (RuntimeException error) {
             complete(pending, null, error);
         }
     }
 
-    private void complete(Pending pending, String id, Throwable error) {
+    private void complete(Pending pending, CloudflareClient.Selection selection, Throwable error) {
         RequestSlot slot = requests.get(pending.requester());
         if (slot == null || !slot.waiting() || slot.started() != pending.started()) {
             return;
@@ -242,11 +243,12 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 ResolutionSource.RELOADED, true, question.test());
             return;
         }
-        if (error != null) {
+        if (error != null || selection.unavailable()) {
             result(sender, current, current.message("answers.unavailable"), ResolutionSource.UNAVAILABLE, true, question.test());
             return;
         }
         Instant time = Instant.now();
+        String id = selection.id();
         String answer = id == null ? null : readyReply(current, id, world(sender), time);
         if (answer == null) {
             result(sender, current, current.message("answers.invalid-response"), ResolutionSource.INVALID, true, question.test());
@@ -259,7 +261,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 cache.pollFirstEntry();
             }
         }
-        selected(sender, current, question, id, answer, ResolutionSource.MODEL, true, continued, time);
+        ResolutionSource source = selection.fallback() ? ResolutionSource.FALLBACK : ResolutionSource.MODEL;
+        selected(sender, current, question, id, answer, source, true, continued, time);
     }
 
     private void selected(CommandSender sender, PluginConfig current, Question question, String id, String answer,
@@ -326,6 +329,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             config = loaded;
             cache.clear();
             history.clear();
+            cloudflare.resetBackups();
             notice(sender, "admin.reload-ok", "count", Integer.toString(loaded.faq().size()));
         } catch (IOException | IllegalArgumentException exception) {
             notice(sender, "admin.reload-failed", "error", exception.getMessage());
@@ -364,6 +368,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     private enum ResolutionSource {
         EXACT("admin.source-exact"), TYPO("admin.source-typo"), CACHE("admin.source-cache"), MODEL("admin.source-model"),
+        FALLBACK("admin.source-fallback"),
         CONTEXT("admin.source-context"), READY("admin.source-ready"),
         UNAVAILABLE("admin.source-unavailable"), INVALID("admin.source-invalid"), LIMITED("admin.source-limited"),
         RELOADED("admin.source-reloaded");

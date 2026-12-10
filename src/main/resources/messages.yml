@@ -52,6 +52,7 @@ admin:
   source-context: 'готовый ответ по теме диалога'
   source-ready: 'готовое сообщение'
   source-model: 'модель'
+  source-fallback: 'резервная модель'
   source-unavailable: 'API недоступен'
   source-invalid: 'модель не вернула допустимый ID'
   source-limited: 'ограничение запросов'

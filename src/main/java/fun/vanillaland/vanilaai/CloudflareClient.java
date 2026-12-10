@@ -5,16 +5,24 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -33,29 +41,130 @@ final class CloudflareClient {
     );
     private static final Pattern PLACEHOLDERS = Pattern.compile(
         Pattern.quote(PluginConfig.FAQ_PLACEHOLDER) + "|" + Pattern.quote(PluginConfig.CONVERSATION_PLACEHOLDER));
-    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build();
+    // В Workers AI 3040 — занятость модели, а 3036 — общая квота аккаунта.
+    private static final Set<Integer> ACCOUNT_ERRORS = Set.of(3023, 3036);
+    private static final Set<Integer> MODEL_ERRORS = Set.of(3008, 3040, 3041, 5007, 5016, 5018, 5028, 5035);
+    private static final long BACKUP_PAUSE = TimeUnit.SECONDS.toNanos(30);
+    private final HttpClient client;
+    private final ConcurrentMap<String, Long> pausedBackups = new ConcurrentHashMap<>();
 
-    CompletableFuture<String> choose(PluginConfig.Cloudflare config, String prompt, String question,
-                                     List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue) {
+    CloudflareClient() {
+        this(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build());
+    }
+
+    CloudflareClient(HttpClient client) {
+        this.client = client;
+    }
+
+    CompletableFuture<Selection> choose(PluginConfig.Cloudflare config, String prompt, String question,
+                                        List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue,
+                                        BooleanSupplier canContinue) {
+        long start = System.nanoTime();
+        long totalBudget = TimeUnit.SECONDS.toNanos(config.timeoutSeconds());
+        List<PluginConfig.Model> backups = config.fallback().models();
+        long primaryBudget = nextBackup(backups) == null ? totalBudget : Math.min(
+            TimeUnit.SECONDS.toNanos(config.fallback().primaryTimeoutSeconds()), totalBudget * 3 / 4);
+        JsonArray messages = messages(prompt, question, candidates, dialogue);
+        Set<String> allowed = candidates.stream().map(Faq.Entry::id).collect(Collectors.toUnmodifiableSet());
+        CompletableFuture<Selection> selection = request(config, config.model(), messages, allowed, primaryBudget)
+            .thenCompose(primary -> {
+                if (!primary.canFallback() || !canContinue.getAsBoolean()) {
+                    return CompletableFuture.completedFuture(primary.selected(false));
+                }
+                PluginConfig.Model backup = nextBackup(backups);
+                long remaining = totalBudget - (System.nanoTime() - start);
+                if (backup == null || remaining <= 0) {
+                    return CompletableFuture.completedFuture(primary.selected(false));
+                }
+                return request(config, backup, messages, allowed, remaining).thenApply(retry -> {
+                    if (retry.canFallback() && canContinue.getAsBoolean()) {
+                        pausedBackups.put(backup.id(), System.nanoTime());
+                    }
+                    return retry.selected(true);
+                });
+            });
+        long remaining = Math.max(1, totalBudget - (System.nanoTime() - start));
+        return selection.completeOnTimeout(new Selection(null, false, true), remaining, TimeUnit.NANOSECONDS);
+    }
+
+    private PluginConfig.Model nextBackup(List<PluginConfig.Model> backups) {
+        if (backups.isEmpty()) {
+            return null;
+        }
+        long now = System.nanoTime();
+        pausedBackups.entrySet().removeIf(entry -> now - entry.getValue() >= BACKUP_PAUSE);
+        return backups.stream().filter(model -> !pausedBackups.containsKey(model.id())).findFirst().orElse(null);
+    }
+
+    private CompletableFuture<Attempt> request(PluginConfig.Cloudflare config, PluginConfig.Model model,
+                                               JsonArray messages, Set<String> allowed, long budget) {
         var uri = URI.create("https://api.cloudflare.com/client/v4/accounts/" + config.account() + "/ai/run");
         HttpRequest request = HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofSeconds(config.timeoutSeconds()))
+            .timeout(Duration.ofNanos(budget))
             .header("Authorization", "Bearer " + config.token())
             .header("Content-Type", "application/json; charset=utf-8")
-            .POST(HttpRequest.BodyPublishers.ofString(body(config, prompt, question, candidates, dialogue)))
+            .POST(HttpRequest.BodyPublishers.ofString(body(model, config.temperature(), messages)))
             .build();
-        Set<String> allowed = candidates.stream().map(Faq.Entry::id).collect(Collectors.toUnmodifiableSet());
         return client.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-            .thenApply(response -> {
-                if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                    throw new IllegalStateException("Cloudflare HTTP " + response.statusCode());
+            .orTimeout(budget, TimeUnit.NANOSECONDS)
+            .handle((response, error) -> {
+                if (error != null) {
+                    Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+                    return new Attempt(null, cause instanceof IOException || cause instanceof TimeoutException
+                        ? Failure.MODEL_UNAVAILABLE : Failure.UNAVAILABLE);
                 }
-                return acceptedId(response.body(), allowed);
+                Failure failure = responseFailure(response.statusCode(), response.body());
+                if (failure != null) {
+                    return new Attempt(null, failure);
+                }
+                String id = acceptedId(response.body(), allowed);
+                return new Attempt(id, id == null ? Failure.INVALID_REPLY : null);
             });
     }
 
-    static String body(PluginConfig.Cloudflare config, String prompt, String question, List<Faq.Entry> candidates,
-                       ConversationHistory.Dialogue dialogue) {
+    private static Failure responseFailure(int status, String body) {
+        Set<Integer> codes = errorCodes(body);
+        if (status == 401 || codes.stream().anyMatch(ACCOUNT_ERRORS::contains)) {
+            return Failure.UNAVAILABLE;
+        }
+        if (status == 408 || status >= 500 || codes.stream().anyMatch(MODEL_ERRORS::contains)) {
+            return Failure.MODEL_UNAVAILABLE;
+        }
+        return status >= 200 && status < 300 ? null : Failure.UNAVAILABLE;
+    }
+
+    private static Set<Integer> errorCodes(String body) {
+        try {
+            JsonObject response = object(JsonParser.parseString(body));
+            if (response == null) {
+                return Set.of();
+            }
+            Set<Integer> codes = new HashSet<>();
+            JsonElement errors = response.get("errors");
+            if (errors != null && errors.isJsonArray()) {
+                errors.getAsJsonArray().forEach(error -> addErrorCode(codes, error));
+            }
+            addErrorCode(codes, response.get("error"));
+            return codes;
+        } catch (JsonParseException exception) {
+            return Set.of();
+        }
+    }
+
+    private static void addErrorCode(Set<Integer> codes, JsonElement error) {
+        JsonObject entry = object(error);
+        JsonElement code = entry == null ? null : entry.get("code");
+        if (code != null && code.isJsonPrimitive()) {
+            try {
+                codes.add(Integer.parseInt(code.getAsString()));
+            } catch (NumberFormatException ignored) {
+                // Другие ответы API могут содержать текстовый код ошибки.
+            }
+        }
+    }
+
+    static JsonArray messages(String prompt, String question, List<Faq.Entry> candidates,
+                              ConversationHistory.Dialogue dialogue) {
         JsonArray cards = new JsonArray();
         for (Faq.Entry candidate : candidates) {
             JsonObject card = new JsonObject();
@@ -85,15 +194,26 @@ final class CloudflareClient {
         JsonArray messages = new JsonArray();
         messages.add(message("system", system));
         messages.add(message("user", question));
-        JsonObject reasoning = new JsonObject();
-        reasoning.addProperty("effort", config.reasoningEffort());
+        return messages;
+    }
+
+    static String body(PluginConfig.Model model, double temperature, JsonArray messages) {
         JsonObject input = new JsonObject();
         input.add("messages", messages);
-        input.add("reasoning", reasoning);
-        input.addProperty("temperature", config.temperature());
-        input.addProperty("max_tokens", config.maxTokens());
+        input.addProperty("temperature", temperature);
+        if (model.usesThinkingSwitch()) {
+            JsonObject options = new JsonObject();
+            options.addProperty("enable_thinking", model.thinking());
+            input.add("chat_template_kwargs", options);
+            input.addProperty("max_completion_tokens", model.maxTokens());
+        } else {
+            JsonObject reasoning = new JsonObject();
+            reasoning.addProperty("effort", model.reasoningEffort());
+            input.add("reasoning", reasoning);
+            input.addProperty("max_tokens", model.maxTokens());
+        }
         JsonObject body = new JsonObject();
-        body.addProperty("model", config.model());
+        body.addProperty("model", model.id());
         body.add("input", input);
         return body.toString();
     }
@@ -151,5 +271,26 @@ final class CloudflareClient {
 
     void close() {
         client.shutdownNow();
+    }
+
+    void resetBackups() {
+        pausedBackups.clear();
+    }
+
+    record Selection(String id, boolean fallback, boolean unavailable) {
+    }
+
+    private enum Failure {
+        INVALID_REPLY, MODEL_UNAVAILABLE, UNAVAILABLE
+    }
+
+    private record Attempt(String id, Failure failure) {
+        boolean canFallback() {
+            return failure == Failure.INVALID_REPLY || failure == Failure.MODEL_UNAVAILABLE;
+        }
+
+        Selection selected(boolean fallback) {
+            return new Selection(id, fallback, failure != null && failure != Failure.INVALID_REPLY);
+        }
     }
 }

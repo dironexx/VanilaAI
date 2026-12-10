@@ -32,8 +32,24 @@ cloudflare:
   api-token: ''
   model: '@cf/openai/gpt-oss-20b'
   reasoning-effort: 'low'
+  # Используется с Gemma 4 и GLM-4.7-Flash.
+  thinking: false
   temperature: 0.0
   max-tokens: 768
   max-candidates: 10
-  timeout-seconds: 12
+  timeout-seconds: 12 # Общее время на основной и резервный запрос.
   cooldown-seconds: 5
+  fallback:
+    enabled: true
+    primary-timeout-seconds: 7
+    # Порядок выбора. На один вопрос плагин пробует не более одной запасной модели.
+    models:
+      - id: '@cf/openai/gpt-oss-120b'
+        reasoning-effort: 'low'
+        max-tokens: 768
+      - id: '@cf/google/gemma-4-26b-a4b-it'
+        thinking: false
+        max-tokens: 192
+      - id: '@cf/zai-org/glm-4.7-flash'
+        thinking: false
+        max-tokens: 192
