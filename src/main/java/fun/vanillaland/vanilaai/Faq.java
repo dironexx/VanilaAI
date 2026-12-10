@@ -9,6 +9,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -21,6 +22,7 @@ final class Faq {
     private static final String LEGACY_FAQ_SHA256 = "c45aa2b656783a0184f2c1575fa7ee5689de0da540a142c4c30593e1f3502abe";
     private static final String PRE_PUBLIC_FAQ_SHA256 = "cb78e950c0a35f539db71200721ab322262a05bd6cf1798704ef71ffb619c71e";
     private static final String PRE_LOCATION_ALIASES_SHA256 = "b187b0af018c9633e61d18f5a32d8ffff75b812e8f02f7716a1f7e0ab03940ec";
+    private static final String PRE_CASE_ANSWERS_SHA256 = "1ce98a64d0fd5042e16785482ebd30507ce9d0870172cd9efc05b13084502049";
     private final List<Entry> entries;
     private final Map<String, Entry> byId;
     private final Map<String, Map<String, Entry>> byWorld;
@@ -41,7 +43,8 @@ final class Faq {
     static Faq load(Path file) throws IOException {
         var bundled = PluginConfig.bundledYaml("faq.yml");
         String content = Files.readString(file);
-        var yaml = Set.of(LEGACY_FAQ_SHA256, PRE_PUBLIC_FAQ_SHA256, PRE_LOCATION_ALIASES_SHA256).contains(PluginConfig.fingerprint(content))
+        var yaml = Set.of(LEGACY_FAQ_SHA256, PRE_PUBLIC_FAQ_SHA256, PRE_LOCATION_ALIASES_SHA256, PRE_CASE_ANSWERS_SHA256)
+            .contains(PluginConfig.fingerprint(content))
             ? bundled : PluginConfig.readYaml(content, file.getFileName().toString());
         List<?> rows = yaml.getList("entries");
         if (rows == null) {
@@ -85,6 +88,9 @@ final class Faq {
         String section = PluginConfig.line(fields.get("section"), label + "section", 60);
         String question = PluginConfig.line(fields.get("question"), label + "question", 240);
         String answer = PluginConfig.line(fields.get("answer"), label + "answer", PluginConfig.ANSWER_LIMIT);
+        Object configuredAnswers = fields.containsKey("case-answers") ? fields.get("case-answers")
+            : answer.equals(defaults.get("answer")) ? defaults.get("case-answers") : null;
+        CaseAnswers caseAnswers = readCaseAnswers(configuredAnswers, label + "case-answers", answer);
         String world = fields.containsKey("world") ? PluginConfig.line(fields.get("world"), label + "world", 100) : "";
         Object configuredTopic = fields.containsKey("topic") ? fields.get("topic") : defaults.get("topic");
         String topic = configuredTopic == null ? id : PluginConfig.line(configuredTopic, label + "topic", 64);
@@ -100,9 +106,31 @@ final class Faq {
         }
         Set<String> terms = variants.stream().flatMap(variant -> QuestionText.terms(variant).stream())
             .collect(Collectors.toUnmodifiableSet());
-        return new Entry(id, section, question, aliases, answer, world, topic, followUps,
+        return new Entry(id, section, question, aliases, answer, caseAnswers, world, topic, followUps,
             readExpiration(fields.get("expires-at"), label), List.copyOf(variants), terms,
             QuestionText.terms(QuestionText.normalize(answer)));
+    }
+
+    private static CaseAnswers readCaseAnswers(Object value, String label, String answer) {
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof Map<?, ?> fields)) {
+            throw new IllegalArgumentException(label + " должен быть объектом");
+        }
+        Map<CaseQuestion.Intent, String> variants = new EnumMap<>(CaseQuestion.Intent.class);
+        for (var intent : CaseQuestion.Intent.values()) {
+            if (fields.containsKey(intent.key())) {
+                variants.put(intent, PluginConfig.line(fields.get(intent.key()), label + "." + intent.key(), PluginConfig.ANSWER_LIMIT));
+            }
+        }
+        String note = fields.containsKey("amount-note")
+            ? PluginConfig.line(fields.get("amount-note"), label + ".amount-note", PluginConfig.ANSWER_LIMIT) : "";
+        if (!note.isEmpty() && QuestionText.length(variants.getOrDefault(CaseQuestion.Intent.PENALTY, answer) + " " + note)
+            > PluginConfig.ANSWER_LIMIT) {
+            throw new IllegalArgumentException(label + ": ответ о наказании вместе с amount-note превышает 240 символов");
+        }
+        return new CaseAnswers(Map.copyOf(variants), note);
     }
 
     private static List<String> questions(Object value, String label) {
@@ -193,12 +221,14 @@ final class Faq {
 
     List<Entry> candidates(String question, String world, Instant time, int limit, ConversationHistory.Dialogue dialogue) {
         Set<String> terms = QuestionText.terms(question);
+        String preferredRule = CaseQuestion.preferredRule(question);
         boolean followUpOnly = dialogue != null && !dialogue.topic().isEmpty() && QuestionText.fragment(question);
         return active(world, time).stream()
             .filter(entry -> !followUpOnly || entry.topic().equals(dialogue.topic()))
             .map(entry -> new Scored(entry, score(entry, terms) + contextScore(entry, dialogue)))
-            .filter(match -> match.score() > 0)
-            .sorted(Comparator.comparingInt(Scored::score).reversed()
+            .filter(match -> match.score() > 0 || match.entry().id().equals(preferredRule))
+            .sorted(Comparator.comparing((Scored match) -> !match.entry().id().equals(preferredRule))
+                .thenComparing(Comparator.comparingInt(Scored::score).reversed())
                 .thenComparing(match -> match.entry().world().isEmpty()))
             .limit(limit).map(Scored::entry).toList();
     }
@@ -226,9 +256,22 @@ final class Faq {
         return score;
     }
 
-    record Entry(String id, String section, String question, List<String> aliases, String answer,
+    record Entry(String id, String section, String question, List<String> aliases, String answer, CaseAnswers caseAnswers,
                  String world, String topic, Set<String> followUps, Instant expiresAt,
                  List<String> variants, Set<String> terms, Set<String> answerTerms) {
+        String answerFor(String question) {
+            return caseAnswers == null ? answer : answerFor(CaseQuestion.intent(question), CaseQuestion.hasAmount(question));
+        }
+
+        String answerFor(CaseQuestion.Intent intent, boolean amount) {
+            if (caseAnswers == null || intent == null) {
+                return answer;
+            }
+            String text = caseAnswers.variants().getOrDefault(intent, answer);
+            return amount && intent == CaseQuestion.Intent.PENALTY && !caseAnswers.amountNote().isEmpty()
+                ? text + " " + caseAnswers.amountNote() : text;
+        }
+
         boolean active(String queryWorld, Instant time) {
             return (world.isEmpty() || world.equals(queryWorld)) && (expiresAt == null || time.isBefore(expiresAt));
         }
@@ -236,6 +279,9 @@ final class Faq {
         boolean isModRule() {
             return topic.equals("mods") || section.equals("Моды и ресурспаки");
         }
+    }
+
+    private record CaseAnswers(Map<CaseQuestion.Intent, String> variants, String amountNote) {
     }
 
     private record Scored(Entry entry, int score) {

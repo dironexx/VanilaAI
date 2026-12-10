@@ -201,7 +201,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var previous = history.current(id, world, time, current);
         // В историю попадает формулировка из FAQ, а не текст сообщения из общего чата.
         var question = new Question(entry.question(), new CacheKey(world, normalized), id, previous, false, now);
-        selected(player, current, question, Reply.local(entry.answer(), entry.id(), source, false), time);
+        selected(player, current, question, Reply.local(entry.answerFor(normalized), entry.id(), source, false), time);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -255,7 +255,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
         String shortcut = QuestionText.readyReply(normalized);
         if (shortcut != null) {
-            selected(sender, current, request, Reply.local(readyReply(current, shortcut, world, time), shortcut,
+            selected(sender, current, request, Reply.local(readyReply(current, shortcut, world, time, normalized), shortcut,
                 ResolutionSource.READY, false), time);
             return;
         }
@@ -272,7 +272,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
         Faq.Entry exact = current.faq().exact(normalized, world, time);
         if (exact != null) {
-            selected(sender, current, request, Reply.local(exact.answer(), exact.id(), ResolutionSource.EXACT, false), time);
+            selected(sender, current, request, Reply.local(exact.answerFor(normalized), exact.id(), ResolutionSource.EXACT, false), time);
             return;
         }
         String modName = QuestionText.namedModQuestion(normalized);
@@ -286,9 +286,12 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             }
             return;
         }
+        if (answerCaseQuestion(sender, current, request, time)) {
+            return;
+        }
         Faq.Entry followUp = previous == null ? null : current.faq().followUp(normalized, world, time, previous);
         if (followUp != null) {
-            selected(sender, current, request, Reply.local(followUp.answer(), followUp.id(), ResolutionSource.CONTEXT, true), time);
+            selected(sender, current, request, Reply.local(followUp.answerFor(normalized), followUp.id(), ResolutionSource.CONTEXT, true), time);
             return;
         }
         if (QuestionText.incomplete(normalized)) {
@@ -300,13 +303,13 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         boolean unspecifiedBuilding = QuestionText.unspecifiedBuilding(normalized);
         if (unspecifiedBuilding || fragment && previous == null) {
             String clarification = unspecifiedBuilding ? "CLARIFY" : "CLARIFY_CONTEXT";
-            selected(sender, current, request, Reply.local(readyReply(current, clarification, world, time), clarification,
+            selected(sender, current, request, Reply.local(readyReply(current, clarification, world, time, normalized), clarification,
                 ResolutionSource.READY, false), time);
             return;
         }
         Faq.Entry typo = current.fuzzyMatching() && !fragment ? current.faq().typo(normalized, world, time) : null;
         if (typo != null) {
-            selected(sender, current, request, Reply.local(typo.answer(), typo.id(), ResolutionSource.TYPO, false), time);
+            selected(sender, current, request, Reply.local(typo.answerFor(normalized), typo.id(), ResolutionSource.TYPO, false), time);
             return;
         }
 
@@ -318,12 +321,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         boolean cacheable = dialogue == null && !playerContext.has("position") && !playerContext.has("health");
         CachedId cached = cacheable ? cache.get(request.key()) : null;
         if (cached != null) {
-            String answer = time.isBefore(cached.until()) ? readyReply(current, cached.id(), world, time) : null;
+            String answer = time.isBefore(cached.until()) ? readyReply(current, cached.id(), world, time, normalized) : null;
             if (answer != null) {
                 selected(sender, current, request, Reply.local(answer, cached.id(), ResolutionSource.CACHE, false), time);
                 return;
             }
             cache.remove(request.key());
+        }
+        if (dialogue != null) {
+            candidates = current.faq().candidates(normalized, world, time, limit, dialogue);
         }
         if (!current.modelAvailable()) {
             if (fragment) {
@@ -333,14 +339,36 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 boolean missing = current.cloudflare().enabled();
                 String text = current.message(missing ? "answers.not-configured" : "answers.unavailable");
                 result(sender, current, request, new Reply(text, null, ResolutionSource.UNAVAILABLE, false, false,
-                    missing ? CloudflareClient.Failure.NOT_CONFIGURED : null));
+                    missing ? CloudflareClient.Failure.NOT_CONFIGURED : null, diagnosticCandidates(request, candidates)));
             }
             return;
         }
-        if (dialogue != null) {
-            candidates = current.faq().candidates(normalized, world, time, limit, dialogue);
-        }
         askModel(sender, current, request, candidates, dialogue, playerContext, cacheable, ModelRoute.AUTO);
+    }
+
+    private boolean answerCaseQuestion(CommandSender sender, PluginConfig current, Question question, Instant time) {
+        CaseQuestion.Match match = CaseQuestion.match(question.key().question(), question.previous());
+        if (match == null) {
+            return false;
+        }
+        String world = question.key().world();
+        if (match.situation() == CaseQuestion.Situation.UNCLEAR) {
+            List<String> alternatives = List.of(CaseQuestion.Situation.THEFT.id(), CaseQuestion.Situation.FRAUD.id());
+            if (alternatives.stream().anyMatch(id -> current.faq().find(id, world, time) == null)) {
+                return false;
+            }
+            selected(sender, current, question, new Reply(current.message("answers.clarify-theft-or-trade"), match.situation().id(),
+                ResolutionSource.READY, false, false, null, alternatives), time);
+            return true;
+        }
+        Faq.Entry entry = current.faq().find(match.situation().id(), world, time);
+        if (entry == null) {
+            return false;
+        }
+        ResolutionSource source = match.continued() ? ResolutionSource.CONTEXT : ResolutionSource.READY;
+        selected(sender, current, question, Reply.local(entry.answerFor(match.intent(), match.amount()), entry.id(),
+            source, match.continued()), time);
+        return true;
     }
 
     void apiStatus(CommandSender sender) {
@@ -439,7 +467,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
 
         var slot = new RequestSlot(now, question.test());
-        var pending = new Pending(sender, current, requester, slot, question, dialogue, cacheable, route);
+        var pending = new Pending(sender, current, requester, slot, question, dialogue, cacheable, route,
+            diagnosticCandidates(question, candidates));
         requests.put(requester, slot);
         try {
             chooseModel(current, question.text(), candidates, dialogue, playerContext, route,
@@ -494,7 +523,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         boolean continued = pending.dialogue() != null;
         if (current != pending.config()) {
             result(sender, current, question, new Reply(current.message("answers.reloaded-during-request"), null,
-                ResolutionSource.RELOADED, true, continued, null));
+                ResolutionSource.RELOADED, true, continued, null, pending.candidates()));
             return;
         }
         boolean zaiReply = selection != null ? selection.zai() : pending.route() == ModelRoute.ZAI;
@@ -516,15 +545,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             };
             ResolutionSource source = key.equals("answers.unavailable") ? ResolutionSource.UNAVAILABLE : ResolutionSource.LIMITED;
             result(sender, current, question, new Reply(current.message(key), null, source,
-                error != null || selection.apiUsed(), continued, failure));
+                error != null || selection.apiUsed(), continued, failure, pending.candidates()));
             return;
         }
         Instant time = Instant.now();
         String id = selection.id();
-        String answer = id == null ? null : readyReply(current, id, world(sender), time);
+        String answer = id == null ? null : readyReply(current, id, world(sender), time, question.key().question());
         if (answer == null) {
             result(sender, current, question, new Reply(current.message("answers.invalid-response"), id,
-                ResolutionSource.INVALID, true, continued, CloudflareClient.Failure.INVALID_REPLY));
+                ResolutionSource.INVALID, true, continued, CloudflareClient.Failure.INVALID_REPLY, pending.candidates()));
             return;
         }
         if (current.cacheSeconds() > 0 && pending.cacheable()) {
@@ -535,7 +564,12 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
         ResolutionSource source = zaiReply ? ResolutionSource.ZAI
             : selection.fallback() ? ResolutionSource.FALLBACK : ResolutionSource.MODEL;
-        selected(sender, current, question, new Reply(answer, id, source, true, continued, selection.diagnosticFailure()), time);
+        selected(sender, current, question, new Reply(answer, id, source, true, continued, selection.diagnosticFailure(),
+            pending.candidates()), time);
+    }
+
+    private static List<String> diagnosticCandidates(Question question, List<Faq.Entry> candidates) {
+        return question.test() ? candidates.stream().limit(3).map(Faq.Entry::id).toList() : List.of();
     }
 
     private void selected(CommandSender sender, PluginConfig current, Question question, Reply reply, Instant time) {
@@ -556,13 +590,13 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         result(sender, current, question, reply);
     }
 
-    private static String readyReply(PluginConfig current, String id, String world, Instant time) {
+    private static String readyReply(PluginConfig current, String id, String world, Instant time, String normalized) {
         String messageKey = CloudflareClient.SPECIAL_REPLIES.get(id);
         if (messageKey != null) {
             return current.message(messageKey);
         }
         Faq.Entry entry = current.faq().find(id, world, time);
-        return entry == null ? null : entry.answer();
+        return entry == null ? null : entry.answerFor(normalized);
     }
 
     private void recordIfUnanswered(PluginConfig current, Question question, Reply reply, Instant time) {
@@ -664,6 +698,12 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             "history", current.message(reply.historyUsed() ? "admin.test-history-yes" : "admin.test-history-no"),
             "elapsed", Long.toString(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - question.started())),
             "reason", reply.issue() == null ? empty : current.message(reply.issue().messageKey()))));
+        List<String> candidates = reply.candidates();
+        if (candidates.isEmpty() && !reply.apiUsed() && reply.id() != null
+            && current.faq().find(reply.id(), question.key().world(), Instant.now()) != null) {
+            candidates = List.of(reply.id());
+        }
+        sender.sendMessage(style.text(current.message("admin.test-candidates", "ids", candidates.isEmpty() ? empty : String.join(", ", candidates))));
     }
 
     void notice(CommandSender sender, String key, String... values) {
@@ -744,11 +784,16 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     private record Pending(CommandSender sender, PluginConfig config, String requester, RequestSlot slot, Question question,
-                           ConversationHistory.Dialogue dialogue, boolean cacheable, ModelRoute route) {
+                           ConversationHistory.Dialogue dialogue, boolean cacheable, ModelRoute route, List<String> candidates) {
     }
 
     private record Reply(String text, String id, ResolutionSource source, boolean apiUsed, boolean historyUsed,
-                         CloudflareClient.Failure issue) {
+                         CloudflareClient.Failure issue, List<String> candidates) {
+        private Reply(String text, String id, ResolutionSource source, boolean apiUsed, boolean historyUsed,
+                      CloudflareClient.Failure issue) {
+            this(text, id, source, apiUsed, historyUsed, issue, List.of());
+        }
+
         static Reply local(String text, String id, ResolutionSource source, boolean historyUsed) {
             return new Reply(text, id, source, false, historyUsed, null);
         }

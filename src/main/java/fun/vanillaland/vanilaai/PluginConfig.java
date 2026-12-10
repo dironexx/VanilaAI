@@ -34,6 +34,7 @@ record PluginConfig(
     static final int ANSWER_LIMIT = 240;
     private static final String LEGACY_PROMPT_SHA256 = "048c019e46c56bff26d1a03d4b2c2433a32c9f551fb956a18dfb1d7149f1a5d6";
     private static final String PRE_CONTEXT_PROMPT_SHA256 = "1f8e1554920da2423a9f6e8436a6822aa5870c94af9713b1c7828b31aabbdd21";
+    private static final String PRE_CASE_PROMPT_SHA256 = "9fc8634e59166d30214f3ab01d20cb8f8a05eb316cf09f8fbf602235dde60fca";
     private static final String FALLBACK_MODELS = "cloudflare.fallback.models";
     private static final List<Map<String, Object>> OLD_DEFAULT_RESERVES = List.of(
         Map.of("id", "@cf/openai/gpt-oss-120b", "reasoning-effort", "low", "max-tokens", 768),
@@ -65,7 +66,8 @@ record PluginConfig(
         "admin.attempt-files", "admin.attempt-refused", "admin.source-zai", "admin.zai-status-disabled",
         "admin.zai-status-configured", "admin.zai-status-missing", "admin.zai-status-last-failure", "admin.check-usage",
         "admin.test-failure-zai-unavailable", "admin.test-failure-zai-timeout", "admin.test-failure-zai-auth",
-        "admin.test-failure-zai-network", "admin.test-failure-zai-rate"
+        "admin.test-failure-zai-network", "admin.test-failure-zai-rate",
+        "answers.clarify-theft-or-trade", "admin.test-candidates"
     );
     private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.ofEntries(
         Map.entry("answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq."),
@@ -168,7 +170,7 @@ record PluginConfig(
         }
         if (prompt.contains(CONTEXT_PLACEHOLDER)) {
             requireOnce(prompt, CONTEXT_PLACEHOLDER);
-            return prompt;
+            return fingerprint(prompt).equals(PRE_CASE_PROMPT_SHA256) ? bundledText("system-prompt.txt").strip() : prompt;
         }
 
         // Старый штатный шаблон обновляется при загрузке без перезаписи файла.

@@ -31,17 +31,18 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 final class CloudflareClient {
-    static final Map<String, String> SPECIAL_REPLIES = Map.of(
-        "INTERNAL", "answers.internal",
-        "NO_FILE_ACCESS", "answers.no-file-access",
-        "REFUSED", "answers.refused",
-        "OFF_TOPIC", "answers.off-topic",
-        "ABOUT_BOT", "answers.about-bot",
-        "CLARIFY", "answers.clarify",
-        "CLARIFY_CONTEXT", "answers.clarify-context",
-        "ONE_QUESTION", "answers.one-question",
-        "UNKNOWN_MOD", "answers.unknown-mod",
-        "NO_INFO", "answers.no-info"
+    static final Map<String, String> SPECIAL_REPLIES = Map.ofEntries(
+        Map.entry("INTERNAL", "answers.internal"),
+        Map.entry("NO_FILE_ACCESS", "answers.no-file-access"),
+        Map.entry("REFUSED", "answers.refused"),
+        Map.entry("OFF_TOPIC", "answers.off-topic"),
+        Map.entry("ABOUT_BOT", "answers.about-bot"),
+        Map.entry("CLARIFY", "answers.clarify"),
+        Map.entry("CLARIFY_CONTEXT", "answers.clarify-context"),
+        Map.entry("CLARIFY_THEFT_OR_TRADE", "answers.clarify-theft-or-trade"),
+        Map.entry("ONE_QUESTION", "answers.one-question"),
+        Map.entry("UNKNOWN_MOD", "answers.unknown-mod"),
+        Map.entry("NO_INFO", "answers.no-info")
     );
     private static final Pattern PLACEHOLDERS = Pattern.compile(
         Pattern.quote(PluginConfig.FAQ_PLACEHOLDER) + "|" + Pattern.quote(PluginConfig.CONVERSATION_PLACEHOLDER)

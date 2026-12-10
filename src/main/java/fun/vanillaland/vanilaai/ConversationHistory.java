@@ -56,6 +56,7 @@ final class ConversationHistory {
         return switch (id) {
             case "ABOUT_BOT" -> "assistant";
             case "CLARIFY" -> "building";
+            case "CLARIFY_THEFT_OR_TRADE" -> "";
             case "UNKNOWN_MOD" -> "mods";
             case "CLARIFY_CONTEXT", "NO_INFO" -> context != null ? context.topic() : "";
             default -> null;
@@ -72,7 +73,8 @@ final class ConversationHistory {
         }
 
         boolean awaitingClarification() {
-            return last().id().equals("CLARIFY") || last().id().equals("CLARIFY_CONTEXT");
+            return last().id().equals("CLARIFY") || last().id().equals("CLARIFY_CONTEXT")
+                || last().id().equals("CLARIFY_THEFT_OR_TRADE");
         }
 
         boolean matches(String question, List<Faq.Entry> candidates) {
