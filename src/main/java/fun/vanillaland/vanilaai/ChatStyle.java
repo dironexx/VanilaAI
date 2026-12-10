@@ -10,8 +10,13 @@ import net.kyori.adventure.text.format.TextDecoration;
 
 record ChatStyle(String title, TextColor start, TextColor end) {
     private static final Pattern WEB_LINK = Pattern.compile("https://[^\\s]+[^\\s.,!?;:)]");
+    private static final TextColor BODY = TextColor.color(0xDED6CF);
 
     Component text(String text) {
+        return Component.text(text, BODY);
+    }
+
+    private Component gradient(String text) {
         int[] codePoints = text.codePoints().toArray();
         TextComponent.Builder builder = Component.text();
         for (int index = 0; index < codePoints.length; index++) {
@@ -23,15 +28,19 @@ record ChatStyle(String title, TextColor start, TextColor end) {
     }
 
     Component heading(String label) {
-        return text("✦ " + title + "  ›  " + label).decorate(TextDecoration.BOLD);
+        return gradient(label).decorate(TextDecoration.BOLD);
     }
 
     Component notice(String message) {
-        return text("✦ " + title + "  ›  " + message);
+        return gradient(title + ": ").append(text(message));
     }
 
-    Component button(String label, ClickEvent click, String hover) {
-        return text("[" + label + "]").clickEvent(click).hoverEvent(HoverEvent.showText(text(hover)));
+    Component reply(String message, String linkHover) {
+        return gradient(title + ": ").append(answer(message, linkHover));
+    }
+
+    Component link(String label, ClickEvent click, String hover) {
+        return gradient(label).clickEvent(click).hoverEvent(HoverEvent.showText(text(hover)));
     }
 
     Component answer(String value, String linkHover) {
@@ -41,7 +50,7 @@ record ChatStyle(String title, TextColor start, TextColor end) {
         while (matches.find()) {
             builder.append(text(value.substring(offset, matches.start())));
             String url = matches.group();
-            builder.append(text(url).decorate(TextDecoration.UNDERLINED)
+            builder.append(gradient(url).decorate(TextDecoration.UNDERLINED)
                 .clickEvent(ClickEvent.openUrl(url)).hoverEvent(HoverEvent.showText(text(linkHover))));
             offset = matches.end();
         }

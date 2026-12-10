@@ -68,7 +68,14 @@ final class QuestionText {
 
     static String afterTrigger(String message, Set<String> triggers) {
         var match = CHAT_TRIGGER.matcher(message);
-        if (!match.matches() || !triggers.contains(match.group(1).toLowerCase(Locale.ROOT))) {
+        if (!match.matches()) {
+            return null;
+        }
+        String address = match.group(1).toLowerCase(Locale.ROOT);
+        if (address.endsWith(",") || address.endsWith(":")) {
+            address = address.substring(0, address.length() - 1);
+        }
+        if (!triggers.contains(address)) {
             return null;
         }
         return match.group(2) == null ? "" : match.group(2).strip();

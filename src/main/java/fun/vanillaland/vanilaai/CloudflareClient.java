@@ -115,7 +115,7 @@ final class CloudflareClient {
                     if (cause instanceof HttpTimeoutException || cause instanceof TimeoutException) {
                         return new Attempt(null, Failure.TIMEOUT);
                     }
-                    return new Attempt(null, cause instanceof IOException ? Failure.MODEL_UNAVAILABLE : Failure.UNAVAILABLE);
+                    return new Attempt(null, cause instanceof IOException ? Failure.NETWORK : Failure.UNAVAILABLE);
                 }
                 Failure failure = responseFailure(response.statusCode(), response.body());
                 if (failure != null) {
@@ -132,13 +132,19 @@ final class CloudflareClient {
             return Failure.QUOTA;
         }
         if (status == 401 || codes.contains(3023)) {
-            return Failure.UNAVAILABLE;
+            return Failure.AUTHORIZATION;
         }
         if (status == 408 || status == 504 || codes.contains(3008)) {
             return Failure.TIMEOUT;
         }
         if (status >= 500 || codes.stream().anyMatch(MODEL_ERRORS::contains)) {
             return Failure.MODEL_UNAVAILABLE;
+        }
+        if (status == 403) {
+            return Failure.AUTHORIZATION;
+        }
+        if (status == 429) {
+            return Failure.RATE_LIMIT;
         }
         return status >= 200 && status < 300 ? null : Failure.UNAVAILABLE;
     }
@@ -311,7 +317,9 @@ final class CloudflareClient {
     enum Failure {
         INVALID_REPLY("admin.test-failure-id"), TIMEOUT("admin.test-failure-timeout"),
         QUOTA("admin.test-failure-quota"), MODEL_UNAVAILABLE("admin.test-failure-unavailable"),
-        UNAVAILABLE("admin.test-failure-unavailable");
+        UNAVAILABLE("admin.test-failure-unavailable"), NOT_CONFIGURED("admin.test-failure-config"),
+        AUTHORIZATION("admin.test-failure-auth"), NETWORK("admin.test-failure-network"),
+        RATE_LIMIT("admin.test-failure-rate");
 
         private final String messageKey;
 
@@ -326,7 +334,8 @@ final class CloudflareClient {
 
     private record Attempt(String id, Failure failure) {
         boolean canFallback() {
-            return failure == Failure.INVALID_REPLY || failure == Failure.MODEL_UNAVAILABLE || failure == Failure.TIMEOUT;
+            return failure == Failure.INVALID_REPLY || failure == Failure.MODEL_UNAVAILABLE || failure == Failure.TIMEOUT
+                || failure == Failure.NETWORK;
         }
 
         Selection selected(boolean fallback, Failure primaryFailure) {

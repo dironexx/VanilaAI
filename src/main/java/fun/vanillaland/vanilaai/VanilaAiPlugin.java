@@ -6,20 +6,23 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -34,6 +37,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     private final ConversationHistory history = new ConversationHistory();
     private volatile PluginConfig config;
     private CloudflareClient cloudflare;
+    private CloudflareClient.Failure lastCloudFailure;
     private UnansweredQuestions unanswered;
     private BukkitTask unansweredSave;
 
@@ -59,18 +63,42 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
 
         cloudflare = new CloudflareClient();
+        var faqHandler = new FaqCommand(this);
         var askCommand = Objects.requireNonNull(getCommand("vanilaai"));
         askCommand.setExecutor((sender, command, label, arguments) -> {
+            if (arguments.length > 0) {
+                String action = arguments[0].toLowerCase(Locale.ROOT);
+                if (action.equals("faq")) {
+                    return faqHandler.execute(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
+                }
+                if (action.equals("admin")) {
+                    return faqHandler.executeAdmin(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
+                }
+            }
             ask(sender, String.join(" ", arguments), false);
+            if (arguments.length == 0 && sender.hasPermission(ADMIN_PERMISSION)) {
+                notice(sender, "admin.command-help");
+            }
             return true;
         });
-        askCommand.setTabCompleter((sender, command, alias, arguments) -> List.of());
+        askCommand.setTabCompleter((sender, command, alias, arguments) -> {
+            if (arguments.length <= 1) {
+                String prefix = arguments.length == 0 ? "" : arguments[0].toLowerCase(Locale.ROOT);
+                List<String> children = sender.hasPermission(ADMIN_PERMISSION) ? List.of("faq", "admin") : List.of("faq");
+                return children.stream().filter(child -> child.startsWith(prefix)).toList();
+            }
+            return arguments[0].equalsIgnoreCase("admin")
+                ? faqHandler.completeAdmin(sender, Arrays.copyOfRange(arguments, 1, arguments.length)) : List.of();
+        });
         var faqCommand = Objects.requireNonNull(getCommand("faq"));
-        var faqHandler = new FaqCommand(this);
         faqCommand.setExecutor(faqHandler);
         faqCommand.setTabCompleter(faqHandler);
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("Загружено готовых ответов: " + config.faq().size());
+        if (config.cloudflare().enabled() && !config.cloudflare().available()) {
+            getLogger().warning("Cloudflare не настроен: " + String.join(", ", missingCloudflareFields(config.cloudflare()))
+                + ". Подробнее: /vanilaai admin status");
+        }
     }
 
     @Override
@@ -101,6 +129,14 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 ask(player, question, false);
             }
         });
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void hideDuplicateCommands(PlayerCommandSendEvent event) {
+        if (event.getCommands().contains("vanilaai") && getServer().getPluginCommand("vanilaai") == getCommand("vanilaai")) {
+            event.getCommands().remove("vanilaai:vanilaai");
+            event.getCommands().remove("vanilaai:faq");
+        }
     }
 
     void ask(CommandSender sender, String input, boolean test) {
@@ -204,8 +240,10 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 selected(sender, current, request, Reply.local(current.message("answers.clarify-context"), "CLARIFY_CONTEXT",
                     ResolutionSource.READY, dialogue != null), time);
             } else {
-                result(sender, current, request, new Reply(current.message("answers.unavailable"), null,
-                    ResolutionSource.UNAVAILABLE, false, false, CloudflareClient.Failure.UNAVAILABLE));
+                boolean missing = current.cloudflare().enabled();
+                String text = current.message(missing ? "answers.not-configured" : "answers.unavailable");
+                result(sender, current, request, new Reply(text, null, ResolutionSource.UNAVAILABLE, false, false,
+                    missing ? CloudflareClient.Failure.NOT_CONFIGURED : null));
             }
             return;
         }
@@ -213,6 +251,50 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             candidates = current.faq().candidates(normalized, world, time, limit, dialogue);
         }
         askModel(sender, current, request, candidates, dialogue, playerContext, cacheable);
+    }
+
+    void cloudflareStatus(CommandSender sender) {
+        var settings = config.cloudflare();
+        if (!settings.enabled()) {
+            notice(sender, "admin.status-disabled");
+            return;
+        }
+        List<String> missing = missingCloudflareFields(settings);
+        if (!missing.isEmpty()) {
+            notice(sender, "admin.status-missing", "fields", String.join(", ", missing));
+            return;
+        }
+        notice(sender, "admin.status-configured");
+        if (lastCloudFailure != null) {
+            notice(sender, "admin.status-last-failure", "reason", config.message(lastCloudFailure.messageKey()));
+        }
+    }
+
+    private static List<String> missingCloudflareFields(PluginConfig.Cloudflare settings) {
+        List<String> missing = new ArrayList<>(2);
+        if (settings.account().isEmpty()) {
+            missing.add("cloudflare.account-id");
+        }
+        if (settings.token().isEmpty()) {
+            missing.add("cloudflare.api-token");
+        }
+        return missing;
+    }
+
+    void checkCloudflare(CommandSender sender) {
+        PluginConfig current = config;
+        if (!current.cloudflare().available()) {
+            cloudflareStatus(sender);
+            return;
+        }
+        String text = "Где почитать правила сервера?";
+        String world = world(sender);
+        String normalized = QuestionText.normalize(text);
+        UUID player = sender instanceof Player inGame ? inGame.getUniqueId() : null;
+        var request = new Question(text, new CacheKey(world, normalized), player, null, true, System.nanoTime());
+        var rules = current.faq().find("official_rules", world, Instant.now());
+        List<Faq.Entry> candidates = rules == null ? List.of() : List.of(rules);
+        askModel(sender, current, request, candidates, null, new JsonObject(), false);
     }
 
     private void askModel(CommandSender sender, PluginConfig current, Question question, List<Faq.Entry> candidates,
@@ -266,6 +348,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 ResolutionSource.RELOADED, true, continued, null));
             return;
         }
+        lastCloudFailure = error != null ? CloudflareClient.Failure.UNAVAILABLE : selection.failure();
         if (error != null || selection.unavailable()) {
             var failure = error != null ? CloudflareClient.Failure.UNAVAILABLE : selection.diagnosticFailure();
             result(sender, current, question, new Reply(current.message("answers.unavailable"), null,
@@ -368,6 +451,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             cache.clear();
             history.clear();
             cloudflare.resetBackups();
+            lastCloudFailure = null;
             notice(sender, "admin.reload-ok", "count", Integer.toString(loaded.faq().size()));
         } catch (IOException | IllegalArgumentException exception) {
             notice(sender, "admin.reload-failed", "error", exception.getMessage());
@@ -375,22 +459,22 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     private void result(CommandSender sender, PluginConfig current, Question question, Reply reply) {
-        String title = current.message(question.test() ? "admin.test-title" : "chat.answer-title");
         var style = current.style();
-        sender.sendMessage(style.heading(title).append(style.text("  ")).append(style.button(
-            current.message("menu.open-faq"), ClickEvent.runCommand("/faq"), current.message("menu.open-faq-hover"))));
-        sender.sendMessage(style.answer(reply.text(), current.message("menu.open-link-hover")));
-        if (question.test()) {
-            sender.sendMessage(style.text(current.message("admin.test-result",
-                "source", current.message(reply.source().messageKey),
-                "api", current.message(reply.apiUsed() ? "admin.api-yes" : "admin.api-no"))));
-            String empty = current.message("admin.test-empty");
-            sender.sendMessage(style.text(current.message("admin.test-details",
-                "id", reply.id() == null ? empty : reply.id(),
-                "history", current.message(reply.historyUsed() ? "admin.test-history-yes" : "admin.test-history-no"),
-                "elapsed", Long.toString(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - question.started())),
-                "reason", reply.issue() == null ? empty : current.message(reply.issue().messageKey()))));
+        if (!question.test()) {
+            sender.sendMessage(style.reply(reply.text(), current.message("menu.open-link-hover")));
+            return;
         }
+        sender.sendMessage(style.heading(current.message("admin.test-title")));
+        sender.sendMessage(style.answer(reply.text(), current.message("menu.open-link-hover")));
+        sender.sendMessage(style.text(current.message("admin.test-result",
+            "source", current.message(reply.source().messageKey),
+            "api", current.message(reply.apiUsed() ? "admin.api-yes" : "admin.api-no"))));
+        String empty = current.message("admin.test-empty");
+        sender.sendMessage(style.text(current.message("admin.test-details",
+            "id", reply.id() == null ? empty : reply.id(),
+            "history", current.message(reply.historyUsed() ? "admin.test-history-yes" : "admin.test-history-no"),
+            "elapsed", Long.toString(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - question.started())),
+            "reason", reply.issue() == null ? empty : current.message(reply.issue().messageKey()))));
     }
 
     void notice(CommandSender sender, String key, String... values) {

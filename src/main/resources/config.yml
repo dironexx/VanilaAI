@@ -1,12 +1,13 @@
 chat:
   # Регистр букв не учитывается. Вопрос идёт после пробела.
   triggers: ['!Ванилла', '!Ванила', '!Vanilla', '!Vanila']
+  accept-without-exclamation: true
   question-max-length: 240
 
 style:
-  title: 'VanillaLand · Помощник'
-  gradient-start: '#D28C57'
-  gradient-end: '#E7B783'
+  title: 'VanillaLand'
+  gradient-start: '#E89855'
+  gradient-end: '#ECAF74'
 
 faq:
   page-size: 6

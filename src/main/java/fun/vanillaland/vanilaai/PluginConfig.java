@@ -37,7 +37,8 @@ record PluginConfig(
         Map.of("id", "@cf/zai-org/glm-4.7-flash", "thinking", false, "max-tokens", 192)
     );
     private static final List<String> SETTINGS_WITH_DEFAULTS = List.of(
-        "history.enabled", "history.max-turns", "history.idle-minutes", "player-context.enabled", "cloudflare.thinking",
+        "chat.accept-without-exclamation", "history.enabled", "history.max-turns", "history.idle-minutes",
+        "player-context.enabled", "cloudflare.thinking",
         "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS
     );
     private static final List<String> NEW_MESSAGES = List.of(
@@ -45,14 +46,23 @@ record PluginConfig(
         "answers.refused", "answers.player-health", "answers.player-position", "answers.player-world", "answers.player-unavailable",
         "admin.source-context", "admin.source-ready", "admin.source-fallback", "admin.test-details", "admin.test-empty",
         "admin.test-history-yes", "admin.test-history-no", "admin.test-failure-timeout", "admin.test-failure-quota",
-        "admin.test-failure-id", "admin.test-failure-unavailable"
+        "admin.test-failure-id", "admin.test-failure-unavailable", "answers.not-configured", "admin.no-permission",
+        "admin.status-configured", "admin.status-missing", "admin.status-disabled", "admin.status-last-failure",
+        "admin.test-failure-config", "admin.test-failure-auth", "admin.test-failure-network", "admin.test-failure-rate"
+    );
+    private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.of(
+        "answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq.",
+        "chat.help", "Задай вопрос: /vanilaai <вопрос> или {trigger} <вопрос>.",
+        "admin.test-usage", "/faq test <вопрос>",
+        "admin.command-help", "Команды: /faq, /faq reload, /faq test <вопрос>, /faq unanswered [страница].",
+        "menu.not-found", "Эта запись сейчас недоступна. Открой /faq."
     );
     private static final String REQUIRED_MESSAGES = """
         answers.internal answers.off-topic answers.about-bot answers.no-info answers.invalid-response
         answers.unavailable answers.reloaded-during-request
-        chat.answer-title chat.help chat.no-permission chat.question-too-long chat.busy chat.cooldown
-        menu.sections menu.open-faq menu.open-faq-hover menu.open-section-hover menu.show-answer-hover menu.open-link-hover
-        menu.ask menu.ask-hover menu.back menu.previous menu.next menu.page menu.empty menu.not-found
+        chat.help chat.no-permission chat.question-too-long chat.busy chat.cooldown
+        menu.sections menu.open-faq-hover menu.open-section-hover menu.show-answer-hover menu.open-link-hover
+        menu.back menu.previous menu.next menu.page menu.empty menu.not-found
         admin.reload-ok admin.reload-failed admin.test-usage admin.command-help admin.test-title admin.test-result
         admin.api-yes admin.api-no admin.source-exact admin.source-typo admin.source-cache admin.source-model
         admin.source-unavailable admin.source-invalid admin.source-limited admin.source-reloaded
@@ -61,17 +71,28 @@ record PluginConfig(
 
     static PluginConfig load(Path directory) throws IOException {
         YamlConfiguration settings = readYaml(directory.resolve("config.yml"));
+        var defaults = bundledYaml("config.yml");
+        SETTINGS_WITH_DEFAULTS.forEach(key -> settings.addDefault(key, defaults.get(key)));
         List<?> triggers = settings.getList("chat.triggers");
         if (triggers == null || triggers.isEmpty()) {
             throw new IllegalArgumentException("chat.triggers должен содержать хотя бы одно обращение");
         }
+        boolean acceptPlain = bool(settings, "chat.accept-without-exclamation");
         Set<String> normalizedTriggers = new LinkedHashSet<>();
         for (Object value : triggers) {
             String trigger = line(value, "chat.triggers", 40);
-            if (!trigger.matches("![\\p{L}\\p{N}]+")) {
-                throw new IllegalArgumentException("chat.triggers должен содержать обращения вида !Ванилла");
+            if (!trigger.matches("!?[\\p{L}\\p{N}]+")) {
+                throw new IllegalArgumentException("chat.triggers должен содержать обращения вида Ванилла или !Ванилла");
             }
-            normalizedTriggers.add(trigger.toLowerCase(Locale.ROOT));
+            String normalized = trigger.toLowerCase(Locale.ROOT);
+            normalizedTriggers.add(normalized);
+            if (acceptPlain && normalized.startsWith("!")) {
+                normalizedTriggers.add(normalized.substring(1));
+            }
+        }
+        String firstTrigger = line(triggers.getFirst(), "chat.triggers", 40);
+        if (acceptPlain && firstTrigger.startsWith("!")) {
+            firstTrigger = firstTrigger.substring(1);
         }
 
         if (settings.isSet("history") && !settings.isConfigurationSection("history")) {
@@ -83,14 +104,20 @@ record PluginConfig(
         if (settings.isSet("cloudflare.fallback") && !settings.isConfigurationSection("cloudflare.fallback")) {
             throw new IllegalArgumentException("cloudflare.fallback должен быть разделом настроек");
         }
-        var defaults = bundledYaml("config.yml");
-        SETTINGS_WITH_DEFAULTS.forEach(key -> settings.addDefault(key, defaults.get(key)));
         if (OLD_DEFAULT_RESERVES.equals(settings.getList(FALLBACK_MODELS))) {
             settings.set(FALLBACK_MODELS, defaults.getList(FALLBACK_MODELS));
         }
+        if ("VanillaLand · Помощник".equals(settings.getString("style.title"))) {
+            settings.set("style.title", defaults.get("style.title"));
+        }
+        if ("#D28C57".equalsIgnoreCase(settings.getString("style.gradient-start"))
+            && "#E7B783".equalsIgnoreCase(settings.getString("style.gradient-end"))) {
+            settings.set("style.gradient-start", defaults.get("style.gradient-start"));
+            settings.set("style.gradient-end", defaults.get("style.gradient-end"));
+        }
 
         return new PluginConfig(
-            Set.copyOf(normalizedTriggers), line(triggers.getFirst(), "chat.triggers", 40),
+            Set.copyOf(normalizedTriggers), firstTrigger,
             integer(settings, "chat.question-max-length", 20, 512),
             bool(settings, "faq.fuzzy-matching"), integer(settings, "faq.page-size", 1, 12),
             integer(settings, "faq.unanswered-limit", 1, 2000),
@@ -229,12 +256,16 @@ record PluginConfig(
 
     private static Map<String, String> readMessages(Path file) throws IOException {
         YamlConfiguration yaml = readYaml(file);
+        var defaults = bundledYaml("messages.yml");
         Map<String, String> messages = new HashMap<>();
         for (String key : REQUIRED_MESSAGES.strip().split("\\s+")) {
             int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
-            messages.put(key, line(yaml.get(key), "messages.yml: " + key, limit));
+            Object value = yaml.get(key);
+            if (value != null && value.equals(OLD_MESSAGE_DEFAULTS.get(key))) {
+                value = defaults.get(key);
+            }
+            messages.put(key, line(value, "messages.yml: " + key, limit));
         }
-        var defaults = bundledYaml("messages.yml");
         for (String key : NEW_MESSAGES) {
             int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
             messages.put(key, line(yaml.get(key, defaults.get(key)), "messages.yml: " + key, limit));
