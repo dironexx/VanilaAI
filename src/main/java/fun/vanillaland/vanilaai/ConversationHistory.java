@@ -81,8 +81,8 @@ final class ConversationHistory {
         }
 
         boolean matches(String question, List<Faq.Entry> candidates) {
-            return QuestionText.fragment(question)
-                || awaitingClarification() && question.split(" ").length <= 3
+            return QuestionText.durationCondition(question)
+                || awaitingClarification() && !topic.isEmpty() && question.split(" ").length <= 3
                 || !candidates.isEmpty() && candidates.getFirst().topic().equals(topic);
         }
     }

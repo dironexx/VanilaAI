@@ -25,8 +25,10 @@ final class Faq {
         "b187b0af018c9633e61d18f5a32d8ffff75b812e8f02f7716a1f7e0ab03940ec",
         "1ce98a64d0fd5042e16785482ebd30507ce9d0870172cd9efc05b13084502049",
         "70ae18bd9ca26fed759ac3be1bfc73a51be43cbe6c9dfc34811d6281462b944e",
-        "abdf36ff9c8269078abf63f525fa5185bdd86cae585d776a670b9d7ca01e4058"
+        "abdf36ff9c8269078abf63f525fa5185bdd86cae585d776a670b9d7ca01e4058",
+        "fdc172822cf344498ed48ec5f2eb69e6e3f07f7172521bc3562639a485d999f6"
     );
+    private static final Set<String> NEW_CARDS_WITHOUT_SNAPSHOT = Set.of("account_transfer", "project_history", "account_access");
     // Эти значения нужны для обновления изменённых FAQ, созданных до появления снимка поставки.
     private static final Map<String, Map<?, ?>> PREVIOUS_ACCOUNT_CARDS = Map.of(
         "punishment_evasion", Map.of(
@@ -84,7 +86,7 @@ final class Faq {
         }
         for (var entry : latest.entrySet()) {
             String id = entry.getKey();
-            boolean newCard = previousDefaults == null ? id.equals("account_transfer") || id.equals("project_history") : !previous.containsKey(id);
+            boolean newCard = previousDefaults == null ? NEW_CARDS_WITHOUT_SNAPSHOT.contains(id) : !previous.containsKey(id);
             if (newCard && !existing.byId.containsKey(id)) {
                 Map<?, ?> row = entry.getValue();
                 var card = readEntry(row, updated.size() + 1);
@@ -319,10 +321,18 @@ final class Faq {
     }
 
     Entry followUp(String question, String world, Instant time, ConversationHistory.Dialogue dialogue) {
+        String key = QuestionText.followUpKey(question);
         List<Entry> matches = active(world, time).stream()
-            .filter(entry -> entry.topic().equals(dialogue.topic()) && entry.followUps().contains(question)).toList();
+            .filter(entry -> entry.topic().equals(dialogue.topic())
+                && entry.followUps().stream().anyMatch(alias -> QuestionText.followUpKey(alias).equals(key))).toList();
+        // Без нового условия короткое уточнение относится к последней карточке, а не к соседнему правилу.
         return matches.stream().filter(entry -> entry.id().equals(dialogue.last().id())).findFirst()
-            .orElseGet(() -> matches.size() == 1 ? matches.getFirst() : null);
+            .orElseGet(() -> matches.size() == 1 && !QuestionText.genericFollowUp(key) ? matches.getFirst() : null);
+    }
+
+    boolean supportsDurationFollowUp(String topic, String world, Instant time) {
+        return active(world, time).stream().filter(entry -> entry.topic().equals(topic))
+            .flatMap(entry -> entry.followUps().stream()).anyMatch(QuestionText::durationCondition);
     }
 
     List<Entry> candidates(String question, String world, Instant time, int limit, ConversationHistory.Dialogue dialogue) {

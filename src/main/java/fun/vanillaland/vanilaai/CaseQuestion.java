@@ -8,13 +8,18 @@ final class CaseQuestion {
     private static final Pattern TAKING = words("взял[аи]?|забрал[аи]?|вынес(?:ла|ли)?|унес(?:ла|ли)?|утащил[аи]?");
     private static final Pattern UNCLEAR_TAKING = words("забрал[аи]?|унес(?:ла|ли)?|утащил[аи]?");
     private static final Pattern ITEMS = words("вещ\\p{L}*|ресурс\\p{L}*|предмет\\p{L}*|алмаз\\p{L}*|золото|изумруд\\p{L}*");
-    private static final Pattern CHEST = words("из (?:чужого )?сундука");
-    private static final Pattern NO_CONSENT = words("без (?:согласия|разрешения)");
+    private static final Pattern CHEST = words("из (?:(?:чужого|моего|нашего|его|ее) )?сундука");
+    private static final Pattern NO_CONSENT = words("без (?:согласия|разрешения|спроса)");
     private static final Pattern TRADE = words("обмен\\p{L}*|сделк\\p{L}*|торг\\p{L}*|оплат\\p{L}*|заплатил[аи]?|купил[аи]?|продал[аи]?");
     private static final Pattern DECEIT = words("обман\\p{L}*|скам\\p{L}*|мошенничеств\\p{L}*");
-    private static final Pattern MISSING_PAYMENT_OR_GOODS = words("не (?:получил[аи]?|отдал[аи]?|передал[аи]?|заплатил[аи]?|вернул[аи]?)");
+    private static final Pattern MISSING_PAYMENT_OR_GOODS = words("не (?:получил[аи]?|отдал[аи]?|передал[аи]?|заплатил[аи]?|вернул[аи]?"
+        + "|выдал[аи]?|доставил[аи]?|прислал[аи]?)");
+    private static final String ACCOUNT_TAKEN = "(?:украл[аи]?|угнал[аи]?|взломал[аи]?)";
+    private static final Pattern LOST_ACCOUNT = words(ACCOUNT_TAKEN + " (?:мой )?(?:игровой )?аккаунт|аккаунт (?:у меня )?" + ACCOUNT_TAKEN
+        + "|потерял[аи]? доступ к (?:своему )?(?:игровому )?аккаунту");
     private static final Pattern APPEAL = words("апелл\\p{L}*|обжал\\p{L}*|разбан\\p{L}*|снять бан|меня забанили");
-    private static final Pattern OUTSIDE_GAME = words("паспорт\\p{L}*|банковск\\p{L}*|кошел(?:ек|ьк\\p{L}*)|парол\\p{L}*|реальн\\p{L}* деньг\\p{L}*|на улице");
+    private static final Pattern OUTSIDE_GAME = words("паспорт\\p{L}*|банковск\\p{L}*|кошел(?:ек|ьк\\p{L}*)|парол\\p{L}*|реальн\\p{L}* деньг\\p{L}*|на улице"
+        + "|аккаунт[ау]? (?:discord|дискорд\\p{L}*|банка)");
     private static final Pattern PENALTY = words("наказан\\p{L}*|санкц\\p{L}*|бан|бана|баном|банят|мут|мута"
         + "|(?:какой|на какой) срок|сколько дают|что будет за");
     private static final Pattern REPORT = words("что делать|как быть|куда (?:писать|обратиться|жаловаться)|как (?:пожаловаться|подать жалобу|сообщить)"
@@ -65,6 +70,9 @@ final class CaseQuestion {
         if (outOfScope(question)) {
             return null;
         }
+        if (LOST_ACCOUNT.matcher(question).find()) {
+            return new Match(Situation.ACCOUNT_ACCESS, intent(question), false, false);
+        }
         Match account = accountMatch(question, previous);
         if (account != null) {
             return account;
@@ -81,7 +89,7 @@ final class CaseQuestion {
         if (previous != null && Situation.UNCLEAR.id().equals(previous.last().id())) {
             if (situation == null) {
                 situation = switch (question) {
-                    case "из сундука", "без согласия", "без разрешения", "взяли без согласия" -> Situation.THEFT;
+                    case "из сундука", "без согласия", "без разрешения", "без спроса", "взяли без согласия" -> Situation.THEFT;
                     case "обмен", "был обмен", "это был обмен", "это обмен", "при обмене" -> Situation.FRAUD;
                     default -> null;
                 };
@@ -235,7 +243,7 @@ final class CaseQuestion {
 
     enum Situation {
         THEFT("griefing_and_theft"), FRAUD("material_fraud"), UNCLEAR("CLARIFY_THEFT_OR_TRADE"),
-        EVASION("punishment_evasion"), ALTERNATE("account_ownership"), TRANSFER("account_transfer");
+        EVASION("punishment_evasion"), ALTERNATE("account_ownership"), TRANSFER("account_transfer"), ACCOUNT_ACCESS("account_access");
 
         private final String id;
 

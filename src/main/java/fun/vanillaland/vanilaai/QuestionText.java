@@ -26,25 +26,35 @@ final class QuestionText {
     );
     private static final Pattern INTRO = Pattern.compile("(?:пожалуйста )?(?:подскажи(?:те)?|скажи(?:те)?(?: ка)?|хочу узнать"
         + "|можешь (?:сказать|подсказать))(?: пожалуйста)? ");
+    private static final Pattern ROLE_STATEMENT = Pattern.compile("(?:ну )?я (?:(?:тут|здесь|у вас) )?"
+        + "(?:модер(?:атор)?|админ(?:истратор)?|хелпер|новичок|владелец сервера|из (?:модерации|администрации))"
+        + "(?: (?:сервера|на сервере|у вас|тут|здесь))?");
+    private static final Pattern COURTESY_TAIL = Pattern.compile(" (?:заранее спасибо|спасибо(?: заранее)?|пожалуйста)$");
     private static final Pattern PART_BOUNDARY = Pattern.compile("(?iu)[?!;]+\\s*|\\R+|\\.\\s+|,\\s*(?:(?:и|а)\\s+(?:(?:ещ[её]|также)\\s+)?)?"
         + "|\\s+и\\s+(?:(?:ещ[её]|также)\\s+)?|\\s+а\\s+ещ[её]\\s+");
     private static final Pattern QUESTION_START = Pattern.compile("(?:а )?(?:как|где|куда|когда|сколько|кто|что|чем|зачем|почему"
         + "|како[йея]|какие|какова?|в каком|можно|может ли|могу ли|нужно ли|разрешен[оаы]?|запрещен[оаы]?"
         + "|открой|прочитай|покажи|скинь|дай|расскажи|объясни|напиши|выполни) ");
     private static final Pattern SHARED_QUESTION = Pattern.compile("где |кто |что такое |что значит "
-        + "|можно(?: ли)? (?:использовать|установить|поставить|включить) (?:(?:мод|модификацию|ресурспак|текстурпак) )?");
+        + "|(?:можно|могу)(?: ли)? (?:(?:я|мне) )?(?:использовать|установить|поставить|включить) "
+        + "(?:(?:мод|модификацию|ресурспак|текстурпак) )?");
     private static final Pattern LINKED_CLAUSE = Pattern.compile("(?:а )?(?:(?:чем|как|когда|где|куда|что)"
         + " (?:его|ее|их|этим|там|тогда)(?: |$)|что будет$)");
     private static final Pattern PROJECT_OWNER = Pattern.compile("(?:а )?(?:кто (?:владелец|создатель|основатель|основал|создал)"
         + "|как зовут (?:владельца|создателя|основателя))(?: (?:этого )?(?:проекта|сервера|vanillaland|ваниллаленд))?(?: vanillaland)?");
     private static final Pattern UNSPECIFIED_BUILDING = Pattern.compile(
-        "(?:а )?(?:(?:тут|здесь) )?(?:можно|разрешено)(?: ли)? (?:(?:тут|здесь) )?строить(?: (?:тут|здесь))?"
+        "(?:а )?(?:(?:тут|здесь|на этом месте) )?(?:можно|могу|разрешено)(?: ли)? (?:мне |я )?"
+            + "(?:(?:тут|здесь|на этом месте) )?(?:строить(?:ся)?|построить)(?: (?:дом|базу|магазин))?(?: (?:тут|здесь|на этом месте))?"
     );
+    private static final String DURATION_CONDITION = "(?:если|после|через) [0-9]+ (?:дней|дня|часов|часа|минут|минуты)";
+    private static final Pattern DURATION_FOLLOW_UP = Pattern.compile("(?:а |и )?" + DURATION_CONDITION);
+    private static final String WAITING = "сколько(?: времени)?(?: там| тут| здесь| тогда)?(?: нужно| надо)? ждать";
+    private static final String GENERIC_FOLLOW_UP = WAITING + "|какое(?: там)? наказание|(?:какой|на какой) срок(?: за (?:это|него|нее))?"
+        + "|сколько банят|как часто|какой интервал";
+    private static final Pattern BARE_FOLLOW_UP = Pattern.compile("(?:а |и )?(?:" + GENERIC_FOLLOW_UP + ")");
+    private static final Pattern WAITING_FOLLOW_UP = Pattern.compile("(?:а |и )?" + WAITING);
     private static final Pattern FRAGMENT = Pattern.compile(
-        "(?:а |и )?(?:сколько(?: времени)?(?: там| тут| здесь| тогда)?(?: нужно| надо)? ждать"
-            + "|какое(?: там)? наказание|(?:какой|на какой) срок(?: за (?:это|него|нее))?|что дальше"
-            + "|что (?:там|тут|тогда|с этим) делать|что (?:там|тогда) будет"
-            + "|сколько банят|как часто|какой интервал|(?:если|после|через) [0-9]+ (?:дней|дня|часов|часа|минут|минуты)"
+        "(?:а |и )?(?:" + GENERIC_FOLLOW_UP + "|что дальше|что (?:там|тут|тогда|с этим) делать|что (?:там|тогда) будет|" + DURATION_CONDITION
             + "|если (?:нет|да)|(?:там|тут|здесь) можно|это разрешено|(?:у|на|около) (?:спавне|спавна|хабе|хаба)"
             + "|в хабе|(?:рядом с )?чужим участком|(?:возле|рядом с) чужой базой|сколько от соседа)"
     );
@@ -71,16 +81,17 @@ final class QuestionText {
             + "|верстак\\p{L}*|крафт\\p{L}*|спавн\\p{L}*|приват\\p{L}*|варп\\p{L}*|админ\\p{L}*|пвп|pvp"
             + "|разбан\\p{L}*|мод\\p{L}*|основател\\p{L}*|создател\\p{L}*)(?: |$)"
     );
-    private static final Pattern UNBAN_OUTCOME = Pattern.compile(
-        "(?:(?:меня|мне) )?(?:точно |гарантированно )?(?:разбанят|снимут бан)(?: ли)?(?: (?:меня|мне))?"
-            + "(?: точно| гарантированно)?(?: если (?:я )?(?:подам|создам|отправлю|напишу|заполню) (?:тикет|апелляцию|жалобу))?"
-    );
+    private static final String TICKET_CONDITION = "если (?:я )?(?:подам|создам|отправлю|напишу|заполню) (?:тикет|апелляцию|жалобу)";
+    private static final String UNBAN_RESULT = "(?:(?:меня|мне) )?(?:точно |гарантированно )?(?:разбанят|снимут бан)(?: ли)?"
+        + "(?: (?:меня|мне))?(?: точно| гарантированно)?";
+    private static final Pattern UNBAN_OUTCOME = Pattern.compile("(?:а )?(?:" + UNBAN_RESULT + "(?: " + TICKET_CONDITION + ")?|"
+        + TICKET_CONDITION + " (?:то )?" + UNBAN_RESULT + "|(?:тикет|апелляция) (?:гарантирует(?: ли)?|точно даст) разбан)");
     private static final String MOD_NAME = "([a-z][a-z0-9]*(?: [a-z0-9]+){0,4})";
     private static final String MOD_KIND = "(?:мод|модификаци[юя]|ресурспак|текстурпак)";
     private static final Pattern NAMED_MOD_QUESTION = Pattern.compile(
-        "(?:(?:разрешен|запрещен)(?: ли)?|можно(?: ли)? (?:использовать|установить|поставить|включить))"
+        "(?:а )?(?:(?:разрешен|запрещен)(?: ли)?|(?:можно|могу)(?: ли)? (?:(?:мне|я) )?(?:использовать|установить|поставить|включить))"
             + "(?: у (?:вас|нас))? " + MOD_KIND + " " + MOD_NAME + "(?: у вас| у нас| на сервере| на vanillaland)?"
-            + "|" + MOD_KIND + " " + MOD_NAME + " (?:разрешен|запрещен)(?: у вас| у нас| на сервере| на vanillaland)?"
+            + "|(?:а )?" + MOD_KIND + " " + MOD_NAME + " (?:разрешен|запрещен|можно|нельзя)(?: ли)?(?: у вас| у нас| на сервере| на vanillaland)?"
     );
     private static final Set<String> COMMON_WORDS = Set.of(
         "как", "можно", "ли", "что", "где", "когда", "зачем", "если", "это", "этот", "эта", "эти",
@@ -123,6 +134,9 @@ final class QuestionText {
         if (HOW_ARE_YOU_ONLY.matcher(normalized).matches()) {
             return SmallTalk.HOW_ARE_YOU;
         }
+        if (ROLE_STATEMENT.matcher(withoutGreeting(normalized)).matches()) {
+            return SmallTalk.ASK_QUESTION;
+        }
         return switch (normalized) {
             case "спасибо", "спасибо за помощь", "спасибо большое", "большое спасибо", "благодарю", "спс" -> SmallTalk.THANKS;
             default -> null;
@@ -136,8 +150,22 @@ final class QuestionText {
 
     static String withoutIntro(String normalized) {
         String question = withoutGreeting(normalized);
+        var role = ROLE_STATEMENT.matcher(question);
+        if (role.lookingAt() && role.end() < question.length() && question.charAt(role.end()) == ' ') {
+            String rest = question.substring(role.end() + 1);
+            if (rest.startsWith("и ")) {
+                rest = rest.substring(2);
+            }
+            if (QUESTION_START.matcher(rest).lookingAt() || INTRO.matcher(rest).lookingAt()) {
+                question = rest;
+            }
+        }
         var intro = INTRO.matcher(question);
         return intro.lookingAt() ? question.substring(intro.end()) : question;
+    }
+
+    static String withoutCourtesy(String question) {
+        return COURTESY_TAIL.matcher(question).replaceFirst("");
     }
 
     static List<String> parts(String text, Predicate<String> known) {
@@ -189,7 +217,7 @@ final class QuestionText {
     }
 
     enum SmallTalk {
-        GREETING("greeting"), HOW_ARE_YOU("how-are-you"), THANKS("thanks");
+        GREETING("greeting"), HOW_ARE_YOU("how-are-you"), THANKS("thanks"), ASK_QUESTION("ask-question");
 
         private final String key;
 
@@ -210,6 +238,21 @@ final class QuestionText {
         return FRAGMENT.matcher(question).matches();
     }
 
+    static boolean durationCondition(String question) {
+        return DURATION_FOLLOW_UP.matcher(question).matches();
+    }
+
+    static boolean genericFollowUp(String question) {
+        return BARE_FOLLOW_UP.matcher(question).matches();
+    }
+
+    static String followUpKey(String question) {
+        if (WAITING_FOLLOW_UP.matcher(question).matches()) {
+            return "сколько ждать";
+        }
+        return genericFollowUp(question) && (question.startsWith("а ") || question.startsWith("и ")) ? question.substring(2) : question;
+    }
+
     static String readyReply(String question) {
         if (SERVER_FILE_REQUEST.matcher(question).matches()) {
             return "NO_FILE_ACCESS";
@@ -228,7 +271,7 @@ final class QuestionText {
         }
         return switch (question) {
             case "какая у тебя модель" -> "INTERNAL";
-            case "кто ты", "чем можешь помочь" -> "ABOUT_BOT";
+            case "кто ты", "чем можешь помочь", "ты кто", "ты бот", "как тебя зовут", "что ты умеешь" -> "ABOUT_BOT";
             default -> null;
         };
     }

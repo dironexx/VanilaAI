@@ -241,10 +241,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var request = new Question(question, new CacheKey(world, normalized), player, previous, test, started);
 
         if (smallTalk != null) {
-            List<String> replies = current.smallTalk(smallTalk);
-            int index = smallTalkPosition.getOrDefault(smallTalk, 0) % replies.size();
-            smallTalkPosition.put(smallTalk, (index + 1) % replies.size());
-            result(sender, current, request, Reply.local(replies.get(index), smallTalk.name(), ResolutionSource.READY, false), 0, 1);
+            result(sender, current, request, smallTalkReply(current, smallTalk), 0, 1);
             return;
         }
 
@@ -273,12 +270,32 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     private static String lookupText(PluginConfig config, String normalized, String world, Instant time) {
         String question = QuestionText.withoutGreeting(normalized);
-        return config.faq().exact(question, world, time) == null ? QuestionText.withoutIntro(normalized) : question;
+        if (config.faq().exact(question, world, time) != null) {
+            return question;
+        }
+        question = QuestionText.withoutIntro(normalized);
+        String brief = QuestionText.withoutCourtesy(question);
+        if (!brief.equals(question) && (config.faq().exact(brief, world, time) != null || QuestionText.namedModQuestion(brief) != null
+            || PlayerState.requested(brief) != null || QuestionText.readyReply(brief) != null)) {
+            return brief;
+        }
+        return question;
+    }
+
+    private Reply smallTalkReply(PluginConfig current, QuestionText.SmallTalk kind) {
+        List<String> replies = current.smallTalk(kind);
+        int index = smallTalkPosition.getOrDefault(kind, 0) % replies.size();
+        smallTalkPosition.put(kind, (index + 1) % replies.size());
+        return Reply.local(replies.get(index), kind.name(), ResolutionSource.READY, false);
     }
 
     private Reply localReply(PluginConfig current, Question question, Player player, Instant time) {
         String normalized = question.key().question();
         String world = question.key().world();
+        var smallTalk = QuestionText.smallTalk(normalized);
+        if (smallTalk != null) {
+            return smallTalkReply(current, smallTalk);
+        }
         String shortcut = QuestionText.readyReply(normalized);
         if (shortcut != null) {
             return Reply.local(readyReply(current, shortcut, world, time, normalized), shortcut, ResolutionSource.READY, false);
@@ -320,7 +337,9 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
         boolean fragment = QuestionText.fragment(normalized);
         boolean unspecifiedBuilding = QuestionText.unspecifiedBuilding(normalized);
-        if (unspecifiedBuilding || fragment && previous == null) {
+        boolean durationFollowUp = previous != null && QuestionText.durationCondition(normalized)
+            && current.faq().supportsDurationFollowUp(previous.topic(), world, time);
+        if (unspecifiedBuilding || fragment && !durationFollowUp) {
             String clarification = unspecifiedBuilding ? "CLARIFY" : "CLARIFY_CONTEXT";
             return Reply.local(readyReply(current, clarification, world, time, normalized), clarification, ResolutionSource.READY, false);
         }
@@ -568,8 +587,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         for (Part part : pending.parts()) {
             Reply answer;
             if (part.query() != null) {
-                String id = ids.hasNext() ? ids.next() : null;
-                answer = modelReply(current, part, id, selection, failure, world, time, multiple);
+                String id = ids.hasNext() ? ids.next() : "";
+                answer = modelReply(current, part, id.isEmpty() ? null : id, selection, failure, world, time, multiple);
             } else {
                 answer = part.reply();
                 String id = answer.id();

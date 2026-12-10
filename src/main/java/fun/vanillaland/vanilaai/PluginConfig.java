@@ -39,7 +39,8 @@ record PluginConfig(
         "1f8e1554920da2423a9f6e8436a6822aa5870c94af9713b1c7828b31aabbdd21",
         "9fc8634e59166d30214f3ab01d20cb8f8a05eb316cf09f8fbf602235dde60fca",
         "b54e7df52772c50332afccde2c093d7b40eb149cf5d8df883979b420698cf071",
-        "98559d8956535947c4fda79326fd9c6e01d619321058fa82a5fb76ced71b127c"
+        "98559d8956535947c4fda79326fd9c6e01d619321058fa82a5fb76ced71b127c",
+        "0a653e82c1b47fdd1691007f4aaaa5182a4fa908cebbb9f3146bace952112668"
     );
     private static final String FALLBACK_MODELS = "cloudflare.fallback.models";
     private static final List<Map<String, Object>> OLD_DEFAULT_RESERVES = List.of(

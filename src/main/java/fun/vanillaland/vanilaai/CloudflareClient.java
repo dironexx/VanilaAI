@@ -46,6 +46,7 @@ final class CloudflareClient {
         Map.entry("UNKNOWN_MOD", "answers.unknown-mod"),
         Map.entry("NO_INFO", "answers.no-info")
     );
+    private static final Set<String> MODEL_REPLIES = Set.of("INTERNAL", "NO_FILE_ACCESS", "REFUSED", "OFF_TOPIC", "CLARIFY_CONTEXT", "NO_INFO");
     private static final String MULTIPART_INSTRUCTIONS = """
 
         Сообщение пользователя в этом запросе — JSON-массив отдельных вопросов. Для каждого элемента применяй правила выше отдельно,
@@ -348,18 +349,19 @@ final class CloudflareClient {
                 return List.of();
             }
             List<String> ids = new ArrayList<>(lines.length);
+            boolean anyAccepted = false;
             for (int index = 0; index < lines.length; index++) {
                 String id = lines[index].strip();
                 // Старый пользовательский шаблон мог по-прежнему запрашивать этот код.
                 if (id.equals("ONE_QUESTION")) {
                     id = "NO_INFO";
                 }
-                if (!allowed.get(index).contains(id) && !SPECIAL_REPLIES.containsKey(id)) {
-                    return List.of();
-                }
-                ids.add(id);
+                boolean accepted = allowed.get(index).contains(id) || MODEL_REPLIES.contains(id);
+                // При совпадении числа строк можно сохранить корректные ответы на соседние части.
+                ids.add(accepted ? id : "");
+                anyAccepted |= accepted;
             }
-            return List.copyOf(ids);
+            return anyAccepted ? List.copyOf(ids) : List.of();
         } catch (JsonParseException exception) {
             return List.of();
         }
