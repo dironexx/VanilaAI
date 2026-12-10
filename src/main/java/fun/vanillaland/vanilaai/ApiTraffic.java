@@ -7,7 +7,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 
-final class CloudflareTraffic {
+final class ApiTraffic {
     private final ArrayDeque<Instant> attempts = new ArrayDeque<>();
     private Instant quotaUntil = Instant.EPOCH;
     private Instant rateLimitUntil = Instant.EPOCH;

@@ -14,6 +14,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 final class RefusedRequests {
     private static final Pattern TOKENS = Pattern.compile(
         "(?i)\\b(?:cfat_[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,}|sk-[a-z0-9_-]{16,}"
+            + "|[a-f0-9]{32}\\.[a-z0-9_-]{12,}"
             + "|bearer\\s+[a-z0-9._~+/-]{12,}={0,2})"
     );
     private static final Pattern CREDENTIAL_FIELDS = Pattern.compile(

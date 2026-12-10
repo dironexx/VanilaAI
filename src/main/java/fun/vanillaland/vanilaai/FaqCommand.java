@@ -59,8 +59,16 @@ final class FaqCommand implements TabExecutor {
             case "help" -> faqHelp(sender, config);
             case "section" -> section(sender, config, args);
             case "show" -> show(sender, config, args);
-            case "status" -> plugin.cloudflareStatus(sender);
-            case "check" -> plugin.checkCloudflare(sender);
+            case "status" -> plugin.apiStatus(sender);
+            case "check" -> {
+                if (args.length == 1 || (args.length == 2 && args[1].equalsIgnoreCase("cloudflare"))) {
+                    plugin.checkCloudflare(sender);
+                } else if (args.length == 2 && args[1].equalsIgnoreCase("zai")) {
+                    plugin.checkZai(sender);
+                } else {
+                    plugin.notice(sender, "admin.check-usage");
+                }
+            }
             case "reload" -> plugin.reloadSettings(sender);
             case "test" -> plugin.ask(sender, String.join(" ", Arrays.copyOfRange(args, 1, args.length)), true);
             case "unanswered" -> unanswered(sender, config, requestedPage(args, 1));
@@ -76,6 +84,10 @@ final class FaqCommand implements TabExecutor {
     }
 
     List<String> completeAdmin(CommandSender sender, String[] args) {
+        if (args.length == 2 && sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION) && args[0].equalsIgnoreCase("check")) {
+            String search = args[1].toLowerCase(Locale.ROOT);
+            return List.of("cloudflare", "zai").stream().filter(option -> option.startsWith(search)).toList();
+        }
         if (args.length != 1 || !sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION)) {
             return List.of();
         }

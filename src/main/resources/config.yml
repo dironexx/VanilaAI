@@ -71,3 +71,12 @@ cloudflare:
       - id: '@cf/zai-org/glm-4.7-flash'
         thinking: false
         max-tokens: 192
+
+zai:
+  # Отдельный резерв. Без ключа запросы сюда не идут.
+  enabled: true
+  token-env: 'ZAI_API_KEY'
+  api-token: ''
+  model: 'glm-4.7-flash'
+  requests-per-minute: 10
+  max-tokens: 192

@@ -16,7 +16,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -41,7 +43,9 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     private final ConversationHistory history = new ConversationHistory();
     private volatile PluginConfig config;
     private CloudflareClient cloudflare;
+    private ZaiClient zaiClient;
     private CloudflareClient.Failure lastCloudFailure;
+    private CloudflareClient.Failure lastZaiFailure;
     private UnansweredQuestions unanswered;
     private RefusedRequests refusedRequests;
     private BukkitTask logSave;
@@ -73,6 +77,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
 
         cloudflare = new CloudflareClient();
+        zaiClient = new ZaiClient();
         var faqHandler = new FaqCommand(this);
         var askCommand = Objects.requireNonNull(getCommand("vanilaai"));
         askCommand.setExecutor((sender, command, label, arguments) -> {
@@ -120,6 +125,9 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         saveLogs();
         if (cloudflare != null) {
             cloudflare.close();
+        }
+        if (zaiClient != null) {
+            zaiClient.close();
         }
         requests.clear();
         publicFaqReplies.clear();
@@ -305,7 +313,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         int limit = current.cloudflare().candidates();
         var candidates = current.faq().candidates(normalized, world, time, limit);
         var dialogue = previous != null && previous.matches(normalized, candidates) ? previous : null;
-        JsonObject playerContext = current.playerContextEnabled() && current.cloudflare().available() && inGame != null
+        JsonObject playerContext = current.playerContextEnabled() && current.modelAvailable() && inGame != null
             ? PlayerState.context(inGame, normalized) : new JsonObject();
         boolean cacheable = dialogue == null && !playerContext.has("position") && !playerContext.has("health");
         CachedId cached = cacheable ? cache.get(request.key()) : null;
@@ -317,7 +325,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             }
             cache.remove(request.key());
         }
-        if (!current.cloudflare().available()) {
+        if (!current.modelAvailable()) {
             if (fragment) {
                 selected(sender, current, request, Reply.local(current.message("answers.clarify-context"), "CLARIFY_CONTEXT",
                     ResolutionSource.READY, dialogue != null), time);
@@ -332,10 +340,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         if (dialogue != null) {
             candidates = current.faq().candidates(normalized, world, time, limit, dialogue);
         }
-        askModel(sender, current, request, candidates, dialogue, playerContext, cacheable);
+        askModel(sender, current, request, candidates, dialogue, playerContext, cacheable, ModelRoute.AUTO);
     }
 
-    void cloudflareStatus(CommandSender sender) {
+    void apiStatus(CommandSender sender) {
+        cloudflareStatus(sender);
+        zaiStatus(sender);
+    }
+
+    private void cloudflareStatus(CommandSender sender) {
         var settings = config.cloudflare();
         if (!settings.enabled()) {
             notice(sender, "admin.status-disabled");
@@ -354,6 +367,20 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    private void zaiStatus(CommandSender sender) {
+        var settings = config.zai();
+        if (!settings.enabled()) {
+            notice(sender, "admin.zai-status-disabled");
+        } else if (!settings.available()) {
+            notice(sender, "admin.zai-status-missing");
+        } else {
+            notice(sender, "admin.zai-status-configured");
+            if (lastZaiFailure != null) {
+                notice(sender, "admin.zai-status-last-failure", "reason", config.message(lastZaiFailure.messageKey()));
+            }
+        }
+    }
+
     private static List<String> missingCloudflareFields(PluginConfig.Cloudflare settings) {
         List<String> missing = new ArrayList<>(2);
         if (settings.account().isEmpty()) {
@@ -366,11 +393,23 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     void checkCloudflare(CommandSender sender) {
-        PluginConfig current = config;
-        if (!current.cloudflare().available()) {
+        if (!config.cloudflare().available()) {
             cloudflareStatus(sender);
             return;
         }
+        checkModel(sender, ModelRoute.CLOUDFLARE);
+    }
+
+    void checkZai(CommandSender sender) {
+        if (!config.zai().available()) {
+            zaiStatus(sender);
+            return;
+        }
+        checkModel(sender, ModelRoute.ZAI);
+    }
+
+    private void checkModel(CommandSender sender, ModelRoute route) {
+        PluginConfig current = config;
         String text = "Где почитать правила сервера?";
         String world = world(sender);
         String normalized = QuestionText.normalize(text);
@@ -378,11 +417,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var request = new Question(text, new CacheKey(world, normalized), player, null, true, System.nanoTime());
         var rules = current.faq().find("official_rules", world, Instant.now());
         List<Faq.Entry> candidates = rules == null ? List.of() : List.of(rules);
-        askModel(sender, current, request, candidates, null, new JsonObject(), false);
+        askModel(sender, current, request, candidates, null, new JsonObject(), false, route);
     }
 
     private void askModel(CommandSender sender, PluginConfig current, Question question, List<Faq.Entry> candidates,
-                          ConversationHistory.Dialogue dialogue, JsonObject playerContext, boolean cacheable) {
+                          ConversationHistory.Dialogue dialogue, JsonObject playerContext, boolean cacheable, ModelRoute route) {
         String requester = question.player() == null ? "console:" + sender.getName() : question.player().toString();
         long now = System.nanoTime();
         long cooldown = TimeUnit.SECONDS.toNanos(current.cloudflare().cooldownSeconds());
@@ -400,15 +439,41 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
 
         var slot = new RequestSlot(now, question.test());
-        var pending = new Pending(sender, current, requester, slot, question, dialogue, cacheable);
+        var pending = new Pending(sender, current, requester, slot, question, dialogue, cacheable, route);
         requests.put(requester, slot);
         try {
-            cloudflare.choose(current.cloudflare(), current.prompt(), question.text(), candidates, dialogue, playerContext,
+            chooseModel(current, question.text(), candidates, dialogue, playerContext, route,
                     () -> !slot.superseded && isEnabled() && config == current)
                 .whenComplete((selection, error) -> onServerThread(() -> complete(pending, selection, error)));
         } catch (RuntimeException error) {
             complete(pending, null, error);
         }
+    }
+
+    private CompletableFuture<CloudflareClient.Selection> chooseModel(PluginConfig current, String question,
+                                                                     List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue,
+                                                                     JsonObject playerContext, ModelRoute route, BooleanSupplier canContinue) {
+        long start = System.nanoTime();
+        long budget = TimeUnit.SECONDS.toNanos(current.cloudflare().timeoutSeconds());
+        boolean independent = route == ModelRoute.AUTO && current.zai().available();
+        if (route == ModelRoute.ZAI || (independent && !current.cloudflare().available())) {
+            return zaiClient.choose(current.zai(), current.prompt(), question, candidates, dialogue, playerContext, budget);
+        }
+        var main = cloudflare.choose(current.cloudflare(), current.prompt(), question, candidates, dialogue, playerContext,
+            canContinue, independent);
+        if (!independent) {
+            return main;
+        }
+        return main.thenCompose(primary -> {
+            long remaining = budget - (System.nanoTime() - start);
+            if (primary.id() != null || primary.fallback() || primary.failure() == CloudflareClient.Failure.LOCAL_LIMIT
+                || remaining <= 0 || !canContinue.getAsBoolean()) {
+                return CompletableFuture.completedFuture(primary);
+            }
+            return zaiClient.choose(current.zai(), current.prompt(), question, candidates, dialogue, playerContext, remaining)
+                .thenApply(reserve -> new CloudflareClient.Selection(reserve.id(), reserve.apiUsed(), reserve.failure(),
+                    primary.failure(), primary.apiUsed() || reserve.apiUsed(), true));
+        });
     }
 
     private void complete(Pending pending, CloudflareClient.Selection selection, Throwable error) {
@@ -432,11 +497,20 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 ResolutionSource.RELOADED, true, continued, null));
             return;
         }
-        lastCloudFailure = error != null ? CloudflareClient.Failure.UNAVAILABLE : selection.failure();
+        boolean zaiReply = selection != null ? selection.zai() : pending.route() == ModelRoute.ZAI;
+        var errorFailure = zaiReply ? CloudflareClient.Failure.ZAI_UNAVAILABLE : CloudflareClient.Failure.UNAVAILABLE;
+        if (zaiReply) {
+            lastZaiFailure = error != null ? errorFailure : selection.failure();
+            if (selection != null && selection.primaryFailure() != null) {
+                lastCloudFailure = selection.primaryFailure();
+            }
+        } else {
+            lastCloudFailure = error != null ? errorFailure : selection.failure();
+        }
         if (error != null || selection.unavailable()) {
-            var failure = error != null ? CloudflareClient.Failure.UNAVAILABLE : selection.diagnosticFailure();
+            var failure = error != null ? errorFailure : selection.diagnosticFailure();
             String key = switch (failure) {
-                case LOCAL_LIMIT, RATE_LIMIT -> "answers.cloud-busy";
+                case LOCAL_LIMIT, RATE_LIMIT, ZAI_RATE_LIMIT -> "answers.cloud-busy";
                 case QUOTA -> "answers.cloud-quota";
                 default -> "answers.unavailable";
             };
@@ -459,7 +533,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 cache.pollFirstEntry();
             }
         }
-        ResolutionSource source = selection.fallback() ? ResolutionSource.FALLBACK : ResolutionSource.MODEL;
+        ResolutionSource source = zaiReply ? ResolutionSource.ZAI
+            : selection.fallback() ? ResolutionSource.FALLBACK : ResolutionSource.MODEL;
         selected(sender, current, question, new Reply(answer, id, source, true, continued, selection.diagnosticFailure()), time);
     }
 
@@ -565,6 +640,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             history.clear();
             cloudflare.resetBackups();
             lastCloudFailure = null;
+            lastZaiFailure = null;
             notice(sender, "admin.reload-ok", "count", Integer.toString(loaded.faq().size()));
         } catch (IOException | IllegalArgumentException exception) {
             notice(sender, "admin.reload-failed", "error", exception.getMessage());
@@ -632,7 +708,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     private enum ResolutionSource {
         EXACT("admin.source-exact"), TYPO("admin.source-typo"), CACHE("admin.source-cache"), MODEL("admin.source-model"),
-        FALLBACK("admin.source-fallback"),
+        FALLBACK("admin.source-fallback"), ZAI("admin.source-zai"),
         CONTEXT("admin.source-context"), READY("admin.source-ready"),
         UNAVAILABLE("admin.source-unavailable"), INVALID("admin.source-invalid"), LIMITED("admin.source-limited"),
         RELOADED("admin.source-reloaded");
@@ -643,6 +719,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             this.messageKey = messageKey;
         }
     }
+
+    private enum ModelRoute { AUTO, CLOUDFLARE, ZAI }
 
     private static final class RequestSlot {
         private final long started;
@@ -666,7 +744,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     private record Pending(CommandSender sender, PluginConfig config, String requester, RequestSlot slot, Question question,
-                           ConversationHistory.Dialogue dialogue, boolean cacheable) {
+                           ConversationHistory.Dialogue dialogue, boolean cacheable, ModelRoute route) {
     }
 
     private record Reply(String text, String id, ResolutionSource source, boolean apiUsed, boolean historyUsed,

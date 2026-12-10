@@ -25,7 +25,7 @@ record PluginConfig(
     Set<String> chatTriggers, String firstTrigger, int questionLimit,
     PublicFaq publicFaq,
     boolean fuzzyMatching, int pageSize, int unansweredLimit, int cacheSeconds, int cacheLimit,
-    History history, boolean playerContextEnabled, Audit audit, Cloudflare cloudflare, ChatStyle style, Messages messages,
+    History history, boolean playerContextEnabled, Audit audit, Cloudflare cloudflare, Zai zai, ChatStyle style, Messages messages,
     Faq faq, String prompt
 ) {
     static final String FAQ_PLACEHOLDER = "{{FAQ_ENTRIES_JSON}}";
@@ -45,7 +45,8 @@ record PluginConfig(
         "history.enabled", "history.max-turns", "history.idle-minutes",
         "player-context.enabled", "audit.enabled", "audit.max-entries", "cloudflare.thinking",
         "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS,
-        "cloudflare.limits.requests-per-minute", "cloudflare.limits.max-in-flight"
+        "cloudflare.limits.requests-per-minute", "cloudflare.limits.max-in-flight",
+        "zai.enabled", "zai.token-env", "zai.api-token", "zai.model", "zai.requests-per-minute", "zai.max-tokens"
     );
     private static final List<String> NEW_MESSAGES = List.of(
         "answers.clarify", "answers.clarify-context", "answers.one-question", "answers.unknown-mod", "answers.no-file-access",
@@ -61,7 +62,10 @@ record PluginConfig(
         "help.admin-check", "help.admin-test", "help.admin-reload", "help.admin-unanswered",
         "answers.incomplete-question", "help.player-faq-help", "help.admin-attempts", "admin.attempts-title",
         "admin.attempts-empty", "admin.attempts-disabled", "admin.attempt-info", "admin.attempt-internal",
-        "admin.attempt-files", "admin.attempt-refused"
+        "admin.attempt-files", "admin.attempt-refused", "admin.source-zai", "admin.zai-status-disabled",
+        "admin.zai-status-configured", "admin.zai-status-missing", "admin.zai-status-last-failure", "admin.check-usage",
+        "admin.test-failure-zai-unavailable", "admin.test-failure-zai-timeout", "admin.test-failure-zai-auth",
+        "admin.test-failure-zai-network", "admin.test-failure-zai-rate"
     );
     private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.ofEntries(
         Map.entry("answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq."),
@@ -121,7 +125,7 @@ record PluginConfig(
             firstTrigger = firstTrigger.substring(1);
         }
 
-        for (String path : List.of("history", "player-context", "audit", "chat.public-faq", "cloudflare.fallback", "cloudflare.limits")) {
+        for (String path : List.of("history", "player-context", "audit", "chat.public-faq", "cloudflare.fallback", "cloudflare.limits", "zai")) {
             if (settings.isSet(path) && !settings.isConfigurationSection(path)) {
                 throw new IllegalArgumentException(path + " должен быть разделом настроек");
             }
@@ -148,7 +152,7 @@ record PluginConfig(
             new History(bool(settings, "history.enabled"), integer(settings, "history.max-turns", 1, 8),
                 integer(settings, "history.idle-minutes", 1, 1440)),
             bool(settings, "player-context.enabled"), new Audit(bool(settings, "audit.enabled"), integer(settings, "audit.max-entries", 1, 2000)),
-            cloudflare(settings), new ChatStyle(
+            cloudflare(settings), zai(settings), new ChatStyle(
                 line(settings.get("style.title"), "style.title", 60),
                 color(settings, "style.gradient-start"), color(settings, "style.gradient-end")
             ), readMessages(directory.resolve("messages.yml")), Faq.load(directory.resolve("faq.yml")),
@@ -206,6 +210,10 @@ record PluginConfig(
         return message;
     }
 
+    boolean modelAvailable() {
+        return cloudflare.available() || zai.available();
+    }
+
     List<String> smallTalk(QuestionText.SmallTalk kind) {
         return messages.smallTalk().get(kind);
     }
@@ -244,6 +252,27 @@ record PluginConfig(
             integer(config, "cloudflare.cooldown-seconds", 5, 300), fallback(config, model),
             new Limits(integer(config, "cloudflare.limits.requests-per-minute", 1, 600),
                 integer(config, "cloudflare.limits.max-in-flight", 1, 50)));
+    }
+
+    private static Zai zai(YamlConfiguration config) {
+        String tokenEnv = line(config.get("zai.token-env"), "zai.token-env", 80);
+        if (!tokenEnv.matches("[a-zA-Z_][a-zA-Z0-9_]*")) {
+            throw new IllegalArgumentException("zai.token-env должен быть именем переменной окружения");
+        }
+        String token = System.getenv(tokenEnv);
+        if (token == null || token.isBlank()) {
+            token = config.getString("zai.api-token", "");
+        }
+        token = token.strip();
+        if (!token.matches("[a-zA-Z0-9._-]*")) {
+            throw new IllegalArgumentException("zai.api-token содержит недопустимые символы");
+        }
+        String model = line(config.get("zai.model"), "zai.model", 80);
+        if (!Set.of("glm-4.7-flash", "glm-4.5-flash").contains(model)) {
+            throw new IllegalArgumentException("zai.model: выбери glm-4.7-flash или glm-4.5-flash");
+        }
+        return new Zai(bool(config, "zai.enabled"), token, model, integer(config, "zai.max-tokens", 64, 2048),
+            new Limits(integer(config, "zai.requests-per-minute", 1, 600), 1));
     }
 
     private static Fallback fallback(YamlConfiguration config, Model primary) {
@@ -421,6 +450,12 @@ record PluginConfig(
                       int candidates, int timeoutSeconds, int cooldownSeconds, Fallback fallback, Limits limits) {
         boolean available() {
             return enabled && !account.isEmpty() && !token.isEmpty();
+        }
+    }
+
+    record Zai(boolean enabled, String token, String model, int maxTokens, Limits limits) {
+        boolean available() {
+            return enabled && !token.isEmpty();
         }
     }
 }
