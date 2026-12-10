@@ -1,0 +1,19 @@
+name: VanilaAI
+version: '1.1.0'
+main: fun.vanillaland.vanilaai.VanilaAiPlugin
+description: Игровой справочник VanillaLand с подбором готовых ответов
+api-version: '26.3'
+commands:
+  vanilaai:
+    description: Задать вопрос помощнику VanillaLand
+    usage: /vanilaai <вопрос>
+  faq:
+    description: Открыть справочник VanillaLand
+    usage: /faq
+permissions:
+  vanilaai.use:
+    description: Вопросы помощнику и просмотр справочника
+    default: true
+  vanilaai.admin:
+    description: Перезагрузка, проверка запросов и список вопросов без ответа
+    default: op

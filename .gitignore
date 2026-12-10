@@ -1,0 +1,10 @@
+/target/
+/plugins/
+/unanswered.yml
+/.idea/
+/.vscode/
+*.iml
+*.log
+*.dpapi
+.env
+.env.*

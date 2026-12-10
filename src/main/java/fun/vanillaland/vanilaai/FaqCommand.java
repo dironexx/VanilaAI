@@ -1,0 +1,173 @@
+package fun.vanillaland.vanilaai;
+
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.IntFunction;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabExecutor;
+
+final class FaqCommand implements TabExecutor {
+    private static final Set<String> ADMIN_COMMANDS = Set.of("reload", "test", "unanswered");
+    private final VanilaAiPlugin plugin;
+
+    FaqCommand(VanilaAiPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        String action = args.length == 0 ? "page" : args[0].toLowerCase(Locale.ROOT);
+        String permission = ADMIN_COMMANDS.contains(action) ? VanilaAiPlugin.ADMIN_PERMISSION : VanilaAiPlugin.USE_PERMISSION;
+        if (!sender.hasPermission(permission)) {
+            plugin.notice(sender, "chat.no-permission");
+            return true;
+        }
+
+        PluginConfig config = plugin.settings();
+        switch (action) {
+            case "page" -> sections(sender, config, requestedPage(args, 1));
+            case "section" -> section(sender, config, args);
+            case "show" -> show(sender, config, args);
+            case "reload" -> plugin.reloadSettings(sender);
+            case "test" -> plugin.ask(sender, String.join(" ", Arrays.copyOfRange(args, 1, args.length)), true);
+            case "unanswered" -> unanswered(sender, config, requestedPage(args, 1));
+            default -> {
+                if (sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION)) {
+                    plugin.notice(sender, "admin.command-help");
+                } else {
+                    sections(sender, config, 1);
+                }
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (args.length != 1 || !sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION)) {
+            return List.of();
+        }
+        String search = args[0].toLowerCase(Locale.ROOT);
+        return List.of("reload", "test", "unanswered").stream().filter(option -> option.startsWith(search)).toList();
+    }
+
+    private void sections(CommandSender sender, PluginConfig config, int number) {
+        Map<String, String> sections = new LinkedHashMap<>();
+        for (Faq.Entry entry : config.faq().active(VanilaAiPlugin.world(sender), Instant.now())) {
+            sections.putIfAbsent(entry.section(), entry.id());
+        }
+        var style = config.style();
+        sender.sendMessage(style.heading(config.message("menu.sections")).append(style.text("  ")).append(style.button(
+            config.message("menu.ask"), ClickEvent.suggestCommand("/vanilaai "), config.message("menu.ask-hover"))));
+        if (sections.isEmpty()) {
+            sender.sendMessage(style.text(config.message("menu.empty")));
+            return;
+        }
+        var page = Page.of(List.copyOf(sections.entrySet()), number, config.pageSize());
+        for (var item : page.items()) {
+            sender.sendMessage(style.text("  ├  ").append(style.button(item.getKey(),
+                ClickEvent.runCommand("/faq section " + item.getValue()), config.message("menu.open-section-hover"))));
+        }
+        navigation(sender, config, page, next -> "/faq page " + next);
+    }
+
+    private void section(CommandSender sender, PluginConfig config, String[] args) {
+        String name = args.length < 2 ? null : config.faq().sectionOf(args[1]);
+        if (name == null) {
+            plugin.notice(sender, "menu.not-found");
+            return;
+        }
+        var entries = config.faq().active(VanilaAiPlugin.world(sender), Instant.now()).stream()
+            .filter(entry -> entry.section().equals(name)).toList();
+        var style = config.style();
+        sender.sendMessage(style.heading(name).append(style.text("  ")).append(backButton(config)));
+        if (entries.isEmpty()) {
+            sender.sendMessage(style.text(config.message("menu.empty")));
+            return;
+        }
+        var page = Page.of(entries, requestedPage(args, 2), config.pageSize());
+        for (Faq.Entry entry : page.items()) {
+            sender.sendMessage(style.text("  ├  ").append(style.button(entry.question(),
+                ClickEvent.runCommand("/faq show " + entry.id()), config.message("menu.show-answer-hover"))));
+        }
+        navigation(sender, config, page, next -> "/faq section " + args[1] + " " + next);
+    }
+
+    private void show(CommandSender sender, PluginConfig config, String[] args) {
+        Faq.Entry entry = args.length < 2 ? null : config.faq().find(args[1], VanilaAiPlugin.world(sender), Instant.now());
+        if (entry == null) {
+            plugin.notice(sender, "menu.not-found");
+            return;
+        }
+        var style = config.style();
+        sender.sendMessage(style.heading(entry.question()).append(style.text("  ")).append(style.button(
+            entry.section(), ClickEvent.runCommand("/faq section " + entry.id()), config.message("menu.open-section-hover"))));
+        sender.sendMessage(style.answer(entry.answer(), config.message("menu.open-link-hover")));
+    }
+
+    private void unanswered(CommandSender sender, PluginConfig config, int number) {
+        var style = config.style();
+        sender.sendMessage(style.heading(config.message("admin.unanswered-title")));
+        var questions = plugin.unanswered();
+        if (questions.isEmpty()) {
+            sender.sendMessage(style.text(config.message("admin.unanswered-empty")));
+            return;
+        }
+        var page = Page.of(questions, number, config.pageSize());
+        for (var entry : page.items()) {
+            sender.sendMessage(style.text("  ├  " + entry.question()));
+            sender.sendMessage(style.text("     " + config.message("admin.unanswered-info",
+                "count", Long.toString(entry.count()),
+                "world", entry.world().isEmpty() ? config.message("admin.global-world") : entry.world(),
+                "time", entry.lastSeen().toString())));
+        }
+        navigation(sender, config, page, next -> "/faq unanswered " + next);
+    }
+
+    private static Component backButton(PluginConfig config) {
+        return config.style().button(config.message("menu.back"), ClickEvent.runCommand("/faq"),
+            config.message("menu.open-faq-hover"));
+    }
+
+    private static void navigation(CommandSender sender, PluginConfig config, Page<?> page, IntFunction<String> command) {
+        var style = config.style();
+        Component line = style.text("  └  " + config.message("menu.page",
+            "page", Integer.toString(page.number()), "total", Integer.toString(page.total())));
+        if (page.number() > 1) {
+            String label = config.message("menu.previous");
+            line = line.append(style.text("  ")).append(style.button(label,
+                ClickEvent.runCommand(command.apply(page.number() - 1)), label));
+        }
+        if (page.number() < page.total()) {
+            String label = config.message("menu.next");
+            line = line.append(style.text("  ")).append(style.button(label,
+                ClickEvent.runCommand(command.apply(page.number() + 1)), label));
+        }
+        sender.sendMessage(line);
+    }
+
+    private static int requestedPage(String[] args, int index) {
+        try {
+            return args.length > index ? Integer.parseInt(args[index]) : 1;
+        } catch (NumberFormatException exception) {
+            return 1;
+        }
+    }
+
+    private record Page<T>(List<T> items, int number, int total) {
+        static <T> Page<T> of(List<T> entries, int requested, int size) {
+            int total = Math.max(1, (entries.size() + size - 1) / size);
+            int number = Math.clamp(requested, 1, total);
+            int first = (number - 1) * size;
+            return new Page<>(entries.subList(first, Math.min(first + size, entries.size())), number, total);
+        }
+    }
+}

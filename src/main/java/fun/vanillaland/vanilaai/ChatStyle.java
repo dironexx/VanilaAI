@@ -1,0 +1,50 @@
+package fun.vanillaland.vanilaai;
+
+import java.util.regex.Pattern;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.TextComponent;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.format.TextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+
+record ChatStyle(String title, TextColor start, TextColor end) {
+    private static final Pattern WEB_LINK = Pattern.compile("https://[^\\s]+[^\\s.,!?;:)]");
+
+    Component text(String text) {
+        int[] codePoints = text.codePoints().toArray();
+        TextComponent.Builder builder = Component.text();
+        for (int index = 0; index < codePoints.length; index++) {
+            float fraction = (float) index / Math.max(1, codePoints.length - 1);
+            builder.append(Component.text(new String(Character.toChars(codePoints[index])),
+                TextColor.lerp(fraction, start, end)));
+        }
+        return builder.build();
+    }
+
+    Component heading(String label) {
+        return text("✦ " + title + "  ›  " + label).decorate(TextDecoration.BOLD);
+    }
+
+    Component notice(String message) {
+        return text("✦ " + title + "  ›  " + message);
+    }
+
+    Component button(String label, ClickEvent click, String hover) {
+        return text("[" + label + "]").clickEvent(click).hoverEvent(HoverEvent.showText(text(hover)));
+    }
+
+    Component answer(String value, String linkHover) {
+        var matches = WEB_LINK.matcher(value);
+        TextComponent.Builder builder = Component.text();
+        int offset = 0;
+        while (matches.find()) {
+            builder.append(text(value.substring(offset, matches.start())));
+            String url = matches.group();
+            builder.append(text(url).decorate(TextDecoration.UNDERLINED)
+                .clickEvent(ClickEvent.openUrl(url)).hoverEvent(HoverEvent.showText(text(linkHover))));
+            offset = matches.end();
+        }
+        return builder.append(text(value.substring(offset))).build();
+    }
+}

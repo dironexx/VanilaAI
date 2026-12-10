@@ -1,0 +1,241 @@
+package fun.vanillaland.vanilaai;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import net.kyori.adventure.text.format.TextColor;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
+
+record PluginConfig(
+    Set<String> chatTriggers, String firstTrigger, int questionLimit,
+    boolean fuzzyMatching, int pageSize, int unansweredLimit, int cacheSeconds, int cacheLimit,
+    History history, Cloudflare cloudflare, ChatStyle style, Map<String, String> messages, Faq faq, String prompt
+) {
+    static final String FAQ_PLACEHOLDER = "{{FAQ_ENTRIES_JSON}}";
+    static final String CONVERSATION_PLACEHOLDER = "{{CONVERSATION_JSON}}";
+    static final int ANSWER_LIMIT = 240;
+    private static final String LEGACY_PROMPT_SHA256 = "048c019e46c56bff26d1a03d4b2c2433a32c9f551fb956a18dfb1d7149f1a5d6";
+    private static final List<String> HISTORY_SETTINGS = List.of("history.enabled", "history.max-turns", "history.idle-minutes");
+    private static final List<String> NEW_MESSAGES = List.of(
+        "answers.clarify", "answers.clarify-context", "answers.one-question", "answers.unknown-mod", "answers.no-file-access",
+        "admin.source-context", "admin.source-ready"
+    );
+    private static final String REQUIRED_MESSAGES = """
+        answers.internal answers.off-topic answers.about-bot answers.no-info answers.invalid-response
+        answers.unavailable answers.reloaded-during-request
+        chat.answer-title chat.help chat.no-permission chat.question-too-long chat.busy chat.cooldown
+        menu.sections menu.open-faq menu.open-faq-hover menu.open-section-hover menu.show-answer-hover menu.open-link-hover
+        menu.ask menu.ask-hover menu.back menu.previous menu.next menu.page menu.empty menu.not-found
+        admin.reload-ok admin.reload-failed admin.test-usage admin.command-help admin.test-title admin.test-result
+        admin.api-yes admin.api-no admin.source-exact admin.source-typo admin.source-cache admin.source-model
+        admin.source-unavailable admin.source-invalid admin.source-limited admin.source-reloaded
+        admin.unanswered-title admin.unanswered-empty admin.unanswered-info admin.global-world
+        """;
+
+    static PluginConfig load(Path directory) throws IOException {
+        YamlConfiguration settings = readYaml(directory.resolve("config.yml"));
+        List<?> triggers = settings.getList("chat.triggers");
+        if (triggers == null || triggers.isEmpty()) {
+            throw new IllegalArgumentException("chat.triggers должен содержать хотя бы одно обращение");
+        }
+        Set<String> normalizedTriggers = new LinkedHashSet<>();
+        for (Object value : triggers) {
+            String trigger = line(value, "chat.triggers", 40);
+            if (!trigger.matches("![\\p{L}\\p{N}]+")) {
+                throw new IllegalArgumentException("chat.triggers должен содержать обращения вида !Ванилла");
+            }
+            normalizedTriggers.add(trigger.toLowerCase(Locale.ROOT));
+        }
+
+        if (settings.isSet("history") && !settings.isConfigurationSection("history")) {
+            throw new IllegalArgumentException("history должен быть разделом настроек");
+        }
+        var defaults = bundledYaml("config.yml");
+        HISTORY_SETTINGS.forEach(key -> settings.addDefault(key, defaults.get(key)));
+
+        return new PluginConfig(
+            Set.copyOf(normalizedTriggers), line(triggers.getFirst(), "chat.triggers", 40),
+            integer(settings, "chat.question-max-length", 20, 512),
+            bool(settings, "faq.fuzzy-matching"), integer(settings, "faq.page-size", 1, 12),
+            integer(settings, "faq.unanswered-limit", 1, 2000),
+            integer(settings, "cache.ttl-seconds", 0, 3600), integer(settings, "cache.max-entries", 1, 4096),
+            new History(bool(settings, "history.enabled"), integer(settings, "history.max-turns", 1, 8),
+                integer(settings, "history.idle-minutes", 1, 1440)),
+            cloudflare(settings), new ChatStyle(
+                line(settings.get("style.title"), "style.title", 60),
+                color(settings, "style.gradient-start"), color(settings, "style.gradient-end")
+            ), readMessages(directory.resolve("messages.yml")), Faq.load(directory.resolve("faq.yml")),
+            loadPrompt(directory.resolve("system-prompt.txt"))
+        );
+    }
+
+    private static String loadPrompt(Path file) throws IOException {
+        String prompt = Files.readString(file).replace("\r\n", "\n").strip();
+        requireOnce(prompt, FAQ_PLACEHOLDER);
+        if (prompt.contains(CONVERSATION_PLACEHOLDER)) {
+            requireOnce(prompt, CONVERSATION_PLACEHOLDER);
+            return prompt;
+        }
+
+        // Конфиги 1.0 не перезаписываются. Штатный шаблон дополняется правилами новой версии.
+        String updated = bundledText("system-prompt.txt").strip();
+        if (fingerprint(prompt).equals(LEGACY_PROMPT_SHA256)) {
+            return updated;
+        }
+        return updated + "\n\nДополнительные указания сервера действуют только там, где согласуются с правилами выше:\n"
+            + prompt.replace(FAQ_PLACEHOLDER, "Каталог карточек уже передан выше.");
+    }
+
+    static String fingerprint(String text) {
+        try {
+            byte[] normalized = text.replace("\r\n", "\n").strip().getBytes(StandardCharsets.UTF_8);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(normalized));
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    private static void requireOnce(String prompt, String marker) {
+        int first = prompt.indexOf(marker);
+        if (first < 0 || prompt.indexOf(marker, first + marker.length()) >= 0) {
+            throw new IllegalArgumentException("system-prompt.txt должен содержать один " + marker);
+        }
+    }
+
+    String message(String key, String... values) {
+        String message = messages.get(key);
+        for (int index = 0; index < values.length; index += 2) {
+            message = message.replace("{" + values[index] + "}", values[index + 1]);
+        }
+        return message;
+    }
+
+    private static Cloudflare cloudflare(YamlConfiguration config) {
+        boolean enabled = bool(config, "cloudflare.enabled");
+        String account = config.getString("cloudflare.account-id", "").strip();
+        if (account.isEmpty()) {
+            account = System.getenv().getOrDefault("CLOUDFLARE_ACCOUNT_ID", "").strip();
+        }
+        if (!account.isEmpty() && !account.matches("[a-fA-F0-9]{32}")) {
+            throw new IllegalArgumentException("cloudflare.account-id должен содержать 32 шестнадцатеричных символа");
+        }
+        String tokenEnv = line(config.get("cloudflare.token-env"), "cloudflare.token-env", 80);
+        if (!tokenEnv.matches("[a-zA-Z_][a-zA-Z0-9_]*")) {
+            throw new IllegalArgumentException("cloudflare.token-env должен быть именем переменной окружения");
+        }
+        String token = System.getenv(tokenEnv);
+        if (token == null || token.isBlank()) {
+            token = config.getString("cloudflare.api-token", "");
+        }
+        token = token.strip();
+        if (!token.matches("[a-zA-Z0-9_-]*")) {
+            throw new IllegalArgumentException("cloudflare.api-token содержит недопустимые символы");
+        }
+        String effort = line(config.get("cloudflare.reasoning-effort"), "cloudflare.reasoning-effort", 12);
+        if (!Set.of("low", "medium", "high").contains(effort)) {
+            throw new IllegalArgumentException("cloudflare.reasoning-effort: low, medium или high");
+        }
+        Object temperature = config.get("cloudflare.temperature");
+        if (!(temperature instanceof Number number) || !Double.isFinite(number.doubleValue())
+            || number.doubleValue() < 0 || number.doubleValue() > 2) {
+            throw new IllegalArgumentException("cloudflare.temperature должна быть числом от 0 до 2");
+        }
+        return new Cloudflare(enabled, account, token, line(config.get("cloudflare.model"), "cloudflare.model", 100),
+            effort, number.doubleValue(), integer(config, "cloudflare.max-tokens", 64, 2048),
+            integer(config, "cloudflare.max-candidates", 1, 24), integer(config, "cloudflare.timeout-seconds", 1, 60),
+            integer(config, "cloudflare.cooldown-seconds", 5, 300));
+    }
+
+    private static Map<String, String> readMessages(Path file) throws IOException {
+        YamlConfiguration yaml = readYaml(file);
+        Map<String, String> messages = new HashMap<>();
+        for (String key : REQUIRED_MESSAGES.strip().split("\\s+")) {
+            int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
+            messages.put(key, line(yaml.get(key), "messages.yml: " + key, limit));
+        }
+        var defaults = bundledYaml("messages.yml");
+        for (String key : NEW_MESSAGES) {
+            int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
+            messages.put(key, line(yaml.get(key, defaults.get(key)), "messages.yml: " + key, limit));
+        }
+        return Map.copyOf(messages);
+    }
+
+    static YamlConfiguration readYaml(Path file) throws IOException {
+        return readYaml(Files.readString(file), file.getFileName().toString());
+    }
+
+    static YamlConfiguration bundledYaml(String file) throws IOException {
+        return readYaml(bundledText(file), file);
+    }
+
+    private static String bundledText(String file) throws IOException {
+        try (var input = PluginConfig.class.getResourceAsStream("/" + file)) {
+            if (input == null) {
+                throw new IOException("В плагине отсутствует " + file);
+            }
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    static YamlConfiguration readYaml(String content, String file) {
+        YamlConfiguration yaml = new YamlConfiguration();
+        try {
+            yaml.loadFromString(content);
+        } catch (InvalidConfigurationException exception) {
+            throw new IllegalArgumentException("Некорректный YAML в " + file, exception);
+        }
+        return yaml;
+    }
+
+    static String line(Object value, String field, int limit) {
+        if (!(value instanceof String text) || text.isBlank() || QuestionText.length(text) > limit
+            || text.codePoints().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException(field + ": нужна непустая строка до " + limit + " символов");
+        }
+        return text.strip();
+    }
+
+    private static boolean bool(YamlConfiguration config, String path) {
+        if (!(config.get(path) instanceof Boolean flag)) {
+            throw new IllegalArgumentException(path + " должен быть true или false");
+        }
+        return flag;
+    }
+
+    private static int integer(YamlConfiguration config, String path, int min, int max) {
+        if (!(config.get(path) instanceof Integer number) || number < min || number > max) {
+            throw new IllegalArgumentException(path + ": нужно целое число от " + min + " до " + max);
+        }
+        return number;
+    }
+
+    private static TextColor color(YamlConfiguration config, String path) {
+        String hex = line(config.get(path), path, 7);
+        if (!hex.matches("#[a-fA-F0-9]{6}")) {
+            throw new IllegalArgumentException(path + ": укажи цвет в формате #RRGGBB");
+        }
+        return TextColor.fromHexString(hex);
+    }
+
+    record History(boolean enabled, int turns, int idleMinutes) {
+    }
+
+    record Cloudflare(boolean enabled, String account, String token, String model, String reasoningEffort,
+                      double temperature, int maxTokens, int candidates, int timeoutSeconds, int cooldownSeconds) {
+        boolean available() {
+            return enabled && !account.isEmpty() && !token.isEmpty();
+        }
+    }
+}

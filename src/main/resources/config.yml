@@ -1,0 +1,39 @@
+chat:
+  # Регистр букв не учитывается. Вопрос идёт после пробела.
+  triggers: ['!Ванилла', '!Ванила', '!Vanilla', '!Vanila']
+  question-max-length: 240
+
+style:
+  title: 'VanillaLand · Помощник'
+  gradient-start: '#D28C57'
+  gradient-end: '#E7B783'
+
+faq:
+  page-size: 6
+  fuzzy-matching: true
+  unanswered-limit: 300
+
+cache:
+  ttl-seconds: 600
+  max-entries: 512
+
+history:
+  # История отдельная для каждого игрока и хранится в памяти сервера.
+  enabled: true
+  max-turns: 4
+  idle-minutes: 20
+
+cloudflare:
+  enabled: true
+  # Если поле пустое, используется CLOUDFLARE_ACCOUNT_ID из окружения.
+  account-id: ''
+  # Сначала используется переменная окружения, затем api-token из этого файла.
+  token-env: 'CLOUDFLARE_API_TOKEN'
+  api-token: ''
+  model: '@cf/openai/gpt-oss-20b'
+  reasoning-effort: 'low'
+  temperature: 0.0
+  max-tokens: 768
+  max-candidates: 10
+  timeout-seconds: 12
+  cooldown-seconds: 5
