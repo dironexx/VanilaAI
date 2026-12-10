@@ -23,6 +23,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -42,7 +43,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     private CloudflareClient cloudflare;
     private CloudflareClient.Failure lastCloudFailure;
     private UnansweredQuestions unanswered;
-    private BukkitTask unansweredSave;
+    private RefusedRequests refusedRequests;
+    private BukkitTask logSave;
 
     @Override
     public void onEnable() {
@@ -63,6 +65,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             unanswered = new UnansweredQuestions(directory.resolve("unanswered.yml"), config.unansweredLimit());
         } catch (IOException | IllegalArgumentException exception) {
             getLogger().warning("Список вопросов не загружен: " + exception.getMessage());
+        }
+        try {
+            refusedRequests = new RefusedRequests(directory.resolve("refused-requests.yml"), config.audit().maxEntries());
+        } catch (IOException | IllegalArgumentException exception) {
+            getLogger().warning("Журнал отказов не загружен: " + exception.getMessage());
         }
 
         cloudflare = new CloudflareClient();
@@ -107,10 +114,10 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
-        if (unansweredSave != null) {
-            unansweredSave.cancel();
+        if (logSave != null) {
+            logSave.cancel();
         }
-        saveUnanswered();
+        saveLogs();
         if (cloudflare != null) {
             cloudflare.close();
         }
@@ -123,25 +130,39 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
+        String message = PlainTextComponentSerializer.plainText().serialize(event.originalMessage());
+        if (routeChat(event.getPlayer(), message)) {
+            event.setCancelled(true);
+        }
+    }
+
+    // Некоторые чат-плагины публикуют только Bukkit-событие. Paper переносит его отмену в AsyncChatEvent.
+    @SuppressWarnings("deprecation")
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onLegacyChat(AsyncPlayerChatEvent event) {
+        if (routeChat(event.getPlayer(), event.getMessage())) {
+            event.setCancelled(true);
+        }
+    }
+
+    private boolean routeChat(Player player, String message) {
         PluginConfig current = config;
-        String message = PlainTextComponentSerializer.plainText().serialize(event.message());
         String question = QuestionText.afterTrigger(message, current.chatTriggers());
-        Player player = event.getPlayer();
         if (question == null) {
             if (current.publicFaq().enabled() && QuestionText.length(message) <= current.questionLimit()) {
                 String normalized = QuestionText.withoutGreeting(QuestionText.normalize(message));
-                if (QuestionText.publicQuestion(normalized)) {
+                if (QuestionText.publicQuestion(normalized) || (message.stripTrailing().endsWith("?") && normalized.contains(" "))) {
                     onServerThread(() -> answerPublicFaq(player, normalized));
                 }
             }
-            return;
+            return false;
         }
-        event.setCancelled(true);
         onServerThread(() -> {
             if (player.isOnline()) {
                 ask(player, question, false);
             }
         });
+        return true;
     }
 
     private void answerPublicFaq(Player player, String normalized) {
@@ -260,6 +281,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         Faq.Entry followUp = previous == null ? null : current.faq().followUp(normalized, world, time, previous);
         if (followUp != null) {
             selected(sender, current, request, Reply.local(followUp.answer(), followUp.id(), ResolutionSource.CONTEXT, true), time);
+            return;
+        }
+        if (QuestionText.incomplete(normalized)) {
+            result(sender, current, request, Reply.local(current.message("answers.incomplete-question"), "CLARIFY_CONTEXT",
+                ResolutionSource.READY, false));
             return;
         }
         boolean fragment = QuestionText.fragment(normalized);
@@ -451,6 +477,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
                 reply.historyUsed(), time, current.history());
         }
         recordIfUnanswered(current, question, reply, time);
+        recordIfRefused(sender, current, question, reply, time);
         result(sender, current, question, reply);
     }
 
@@ -478,20 +505,42 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             return;
         }
         unanswered.record(question.text(), world, current.unansweredLimit(), time);
-        if (unansweredSave == null) {
-            unansweredSave = getServer().getScheduler().runTaskLater(this, () -> {
-                unansweredSave = null;
-                saveUnanswered();
+        scheduleLogSave();
+    }
+
+    private void recordIfRefused(CommandSender sender, PluginConfig current, Question question, Reply reply, Instant time) {
+        if (!current.audit().enabled() || refusedRequests == null || question.test() || !(sender instanceof Player player)) {
+            return;
+        }
+        RefusedRequests.Reason reason = RefusedRequests.Reason.fromReply(reply.id());
+        if (reason != null) {
+            refusedRequests.record(player.getName(), question.text(), reason, time, current.audit().maxEntries());
+            scheduleLogSave();
+        }
+    }
+
+    private void scheduleLogSave() {
+        if (logSave == null) {
+            logSave = getServer().getScheduler().runTaskLater(this, () -> {
+                logSave = null;
+                saveLogs();
             }, 100L);
         }
     }
 
-    private void saveUnanswered() {
+    private void saveLogs() {
         if (unanswered != null) {
             try {
                 unanswered.save();
             } catch (IOException exception) {
                 getLogger().warning("Не удалось сохранить unanswered.yml: " + exception.getMessage());
+            }
+        }
+        if (refusedRequests != null) {
+            try {
+                refusedRequests.save();
+            } catch (IOException exception) {
+                getLogger().warning("Не удалось сохранить refused-requests.yml: " + exception.getMessage());
             }
         }
     }
@@ -553,14 +602,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         PluginConfig current = config;
         var style = current.style();
         sender.sendMessage(style.heading(current.message("help.player-title")));
-        sender.sendMessage(style.text(current.message("help.player-question")));
-        sender.sendMessage(style.text(current.message("help.player-chat", "trigger", current.firstTrigger())));
-        sender.sendMessage(style.text(current.message("help.player-faq")));
+        sender.sendMessage(style.helpLine(current.message("help.player-question")));
+        sender.sendMessage(style.helpLine(current.message("help.player-chat", "trigger", current.firstTrigger())));
+        sender.sendMessage(style.helpLine(current.message("help.player-faq")));
+        sender.sendMessage(style.helpLine(current.message("help.player-faq-help")));
         if (current.publicFaq().enabled()) {
             sender.sendMessage(style.text(current.message("help.player-auto")));
         }
         if (sender.hasPermission(ADMIN_PERMISSION)) {
-            sender.sendMessage(style.text(current.message("help.player-admin")));
+            sender.sendMessage(style.helpLine(current.message("help.player-admin")));
         }
     }
 
@@ -570,6 +620,10 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     List<UnansweredQuestions.Entry> unanswered() {
         return unanswered == null ? List.of() : unanswered.top();
+    }
+
+    List<RefusedRequests.Entry> attempts() {
+        return refusedRequests == null ? List.of() : refusedRequests.latest(config.audit().maxEntries());
     }
 
     static String world(CommandSender sender) {

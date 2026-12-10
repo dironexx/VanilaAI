@@ -35,6 +35,14 @@ record ChatStyle(String title, TextColor start, TextColor end) {
         return gradient(title + ": ").append(text(message));
     }
 
+    Component helpLine(String line) {
+        int separator = line.indexOf(" — ");
+        if (separator < 0) {
+            return text(line);
+        }
+        return gradient(line.substring(0, separator)).append(text("  ·  " + line.substring(separator + 3)));
+    }
+
     Component reply(String message, String linkHover) {
         return gradient(title + ": ").append(answer(message, linkHover));
     }

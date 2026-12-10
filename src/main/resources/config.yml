@@ -32,6 +32,11 @@ player-context:
   # Мир передаётся с вопросом. Координаты и здоровье — только в подходящих вопросах.
   enabled: true
 
+audit:
+  # Журнал только отклонённых запросов к помощнику.
+  enabled: true
+  max-entries: 200
+
 cloudflare:
   enabled: true
   # Если поле пустое, используется CLOUDFLARE_ACCOUNT_ID из окружения.

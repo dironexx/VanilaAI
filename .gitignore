@@ -1,6 +1,7 @@
 /target/
 /plugins/
 /unanswered.yml
+/refused-requests.yml
 /.idea/
 /.vscode/
 *.iml

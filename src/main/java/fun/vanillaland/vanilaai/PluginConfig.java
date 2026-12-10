@@ -2,8 +2,10 @@ package fun.vanillaland.vanilaai;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -23,7 +25,7 @@ record PluginConfig(
     Set<String> chatTriggers, String firstTrigger, int questionLimit,
     PublicFaq publicFaq,
     boolean fuzzyMatching, int pageSize, int unansweredLimit, int cacheSeconds, int cacheLimit,
-    History history, boolean playerContextEnabled, Cloudflare cloudflare, ChatStyle style, Messages messages,
+    History history, boolean playerContextEnabled, Audit audit, Cloudflare cloudflare, ChatStyle style, Messages messages,
     Faq faq, String prompt
 ) {
     static final String FAQ_PLACEHOLDER = "{{FAQ_ENTRIES_JSON}}";
@@ -41,7 +43,7 @@ record PluginConfig(
     private static final List<String> SETTINGS_WITH_DEFAULTS = List.of(
         "chat.accept-without-exclamation", "chat.public-faq.enabled", "chat.public-faq.cooldown-seconds",
         "history.enabled", "history.max-turns", "history.idle-minutes",
-        "player-context.enabled", "cloudflare.thinking",
+        "player-context.enabled", "audit.enabled", "audit.max-entries", "cloudflare.thinking",
         "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS,
         "cloudflare.limits.requests-per-minute", "cloudflare.limits.max-in-flight"
     );
@@ -56,13 +58,30 @@ record PluginConfig(
         "answers.cloud-busy", "answers.cloud-quota", "admin.status-limits", "admin.test-failure-local-limit",
         "help.player-title", "help.player-question", "help.player-chat", "help.player-faq", "help.player-auto", "help.player-admin",
         "help.faq-title", "help.faq-menu", "help.faq-local", "help.faq-cloud", "help.admin-title", "help.admin-status",
-        "help.admin-check", "help.admin-test", "help.admin-reload", "help.admin-unanswered"
+        "help.admin-check", "help.admin-test", "help.admin-reload", "help.admin-unanswered",
+        "answers.incomplete-question", "help.player-faq-help", "help.admin-attempts", "admin.attempts-title",
+        "admin.attempts-empty", "admin.attempts-disabled", "admin.attempt-info", "admin.attempt-internal",
+        "admin.attempt-files", "admin.attempt-refused"
     );
-    private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.of(
-        "answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq.",
-        "chat.help", "Задай вопрос: /vanilaai <вопрос> или {trigger} <вопрос>.",
-        "admin.test-usage", "/faq test <вопрос>",
-        "menu.not-found", "Эта запись сейчас недоступна. Открой /faq."
+    private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.ofEntries(
+        Map.entry("answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq."),
+        Map.entry("chat.help", "Задай вопрос: /vanilaai <вопрос> или {trigger} <вопрос>."),
+        Map.entry("admin.test-usage", "/faq test <вопрос>"),
+        Map.entry("menu.not-found", "Эта запись сейчас недоступна. Открой /faq."),
+        Map.entry("help.player-question", "/vanilaai <вопрос> — задать вопрос."),
+        Map.entry("help.player-chat", "{trigger}, <вопрос> — обратиться ко мне в чате."),
+        Map.entry("help.player-faq", "/vanilaai faq — справочник. /vanilaai faq help — как им пользоваться."),
+        Map.entry("help.player-auto", "На знакомые вопросы в общем чате отвечаю тебе лично из справочника."),
+        Map.entry("help.player-admin", "/vanilaai admin help — справка для админов."),
+        Map.entry("help.faq-menu", "Нажми на раздел, затем на вопрос. Для перехода листай страницы."),
+        Map.entry("help.faq-local", "Справочник — готовые ответы VanillaLand. Для него не нужен Cloudflare."),
+        Map.entry("help.faq-cloud", "Если не нашёл вопрос, задай его через /vanilaai <вопрос>. При необходимости подключится модель."),
+        Map.entry("help.admin-status", "/vanilaai admin status — настройки и состояние Cloudflare."),
+        Map.entry("help.admin-check", "/vanilaai admin check — проверить связь с Cloudflare."),
+        Map.entry("help.admin-test", "/vanilaai admin test <вопрос> — источник, ID ответа и время."),
+        Map.entry("help.admin-reload", "/vanilaai admin reload — перечитать настройки и FAQ."),
+        Map.entry("help.admin-unanswered", "/vanilaai admin unanswered — игровые вопросы без ответа."),
+        Map.entry("admin.unanswered-info", "Повторов: {count} · мир: {world} · последний: {time}")
     );
     private static final String REQUIRED_MESSAGES = """
         answers.internal answers.off-topic answers.about-bot answers.no-info answers.invalid-response
@@ -102,7 +121,7 @@ record PluginConfig(
             firstTrigger = firstTrigger.substring(1);
         }
 
-        for (String path : List.of("history", "player-context", "chat.public-faq", "cloudflare.fallback", "cloudflare.limits")) {
+        for (String path : List.of("history", "player-context", "audit", "chat.public-faq", "cloudflare.fallback", "cloudflare.limits")) {
             if (settings.isSet(path) && !settings.isConfigurationSection(path)) {
                 throw new IllegalArgumentException(path + " должен быть разделом настроек");
             }
@@ -128,7 +147,8 @@ record PluginConfig(
             integer(settings, "cache.ttl-seconds", 0, 3600), integer(settings, "cache.max-entries", 1, 4096),
             new History(bool(settings, "history.enabled"), integer(settings, "history.max-turns", 1, 8),
                 integer(settings, "history.idle-minutes", 1, 1440)),
-            bool(settings, "player-context.enabled"), cloudflare(settings), new ChatStyle(
+            bool(settings, "player-context.enabled"), new Audit(bool(settings, "audit.enabled"), integer(settings, "audit.max-entries", 1, 2000)),
+            cloudflare(settings), new ChatStyle(
                 line(settings.get("style.title"), "style.title", 60),
                 color(settings, "style.gradient-start"), color(settings, "style.gradient-end")
             ), readMessages(directory.resolve("messages.yml")), Faq.load(directory.resolve("faq.yml")),
@@ -269,16 +289,11 @@ record PluginConfig(
         var defaults = bundledYaml("messages.yml");
         Map<String, String> messages = new HashMap<>();
         for (String key : REQUIRED_MESSAGES.strip().split("\\s+")) {
-            int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
-            Object value = yaml.get(key);
-            if (value != null && value.equals(OLD_MESSAGE_DEFAULTS.get(key))) {
-                value = defaults.get(key);
-            }
-            messages.put(key, line(value, "messages.yml: " + key, limit));
+            messages.put(key, messageLine(yaml.get(key), defaults.get(key), key));
         }
         for (String key : NEW_MESSAGES) {
-            int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
-            messages.put(key, line(yaml.get(key, defaults.get(key)), "messages.yml: " + key, limit));
+            Object standard = defaults.get(key);
+            messages.put(key, messageLine(yaml.get(key, standard), standard, key));
         }
         Map<QuestionText.SmallTalk, List<String>> smallTalk = new EnumMap<>(QuestionText.SmallTalk.class);
         for (var kind : QuestionText.SmallTalk.values()) {
@@ -292,8 +307,29 @@ record PluginConfig(
         return new Messages(Map.copyOf(messages), Map.copyOf(smallTalk));
     }
 
+    private static String messageLine(Object value, Object standard, String key) {
+        if (value != null && value.equals(OLD_MESSAGE_DEFAULTS.get(key))) {
+            value = standard;
+        }
+        return line(value, "messages.yml: " + key, key.startsWith("answers.") ? ANSWER_LIMIT : 300);
+    }
+
     static YamlConfiguration readYaml(Path file) throws IOException {
         return readYaml(Files.readString(file), file.getFileName().toString());
+    }
+
+    static void writeYaml(Path file, YamlConfiguration yaml) throws IOException {
+        Path temporary = Files.createTempFile(file.getParent(), file.getFileName() + "-", ".tmp");
+        try {
+            Files.writeString(temporary, yaml.saveToString());
+            try {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException exception) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
     }
 
     static YamlConfiguration bundledYaml(String file) throws IOException {
@@ -361,6 +397,9 @@ record PluginConfig(
     }
 
     record PublicFaq(boolean enabled, int cooldownSeconds) {
+    }
+
+    record Audit(boolean enabled, int maxEntries) {
     }
 
     record History(boolean enabled, int turns, int idleMinutes) {

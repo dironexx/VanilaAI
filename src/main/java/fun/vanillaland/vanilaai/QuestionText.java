@@ -121,6 +121,10 @@ final class QuestionText {
         return PUBLIC_QUESTION.matcher(normalized).matches();
     }
 
+    static boolean incomplete(String normalized) {
+        return normalized.codePoints().filter(Character::isLetter).limit(2).count() < 2;
+    }
+
     enum SmallTalk {
         GREETING("greeting"), HOW_ARE_YOU("how-are-you"), THANKS("thanks");
 

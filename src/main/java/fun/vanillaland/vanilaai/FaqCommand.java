@@ -1,6 +1,8 @@
 package fun.vanillaland.vanilaai;
 
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,8 +17,10 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabExecutor;
 
 final class FaqCommand implements TabExecutor {
-    private static final List<String> ADMIN_COMMANDS = List.of("status", "check", "reload", "test", "unanswered");
+    private static final List<String> ADMIN_COMMANDS = List.of("status", "check", "reload", "test", "unanswered", "attempts");
     private static final String FAQ_ROUTE = "/vanilaai faq";
+    private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("dd.MM HH:mm 'UTC'", Locale.ROOT)
+        .withZone(ZoneOffset.UTC);
     private final VanilaAiPlugin plugin;
 
     FaqCommand(VanilaAiPlugin plugin) {
@@ -60,6 +64,7 @@ final class FaqCommand implements TabExecutor {
             case "reload" -> plugin.reloadSettings(sender);
             case "test" -> plugin.ask(sender, String.join(" ", Arrays.copyOfRange(args, 1, args.length)), true);
             case "unanswered" -> unanswered(sender, config, requestedPage(args, 1));
+            case "attempts" -> attempts(sender, config, requestedPage(args, 1));
             default -> faqHelp(sender, config);
         }
         return true;
@@ -88,7 +93,7 @@ final class FaqCommand implements TabExecutor {
         var style = config.style();
         sender.sendMessage(style.heading(config.message("help.admin-title")));
         for (String action : ADMIN_COMMANDS) {
-            sender.sendMessage(style.text(config.message("help.admin-" + action)));
+            sender.sendMessage(style.helpLine(config.message("help.admin-" + action)));
         }
     }
 
@@ -97,7 +102,7 @@ final class FaqCommand implements TabExecutor {
         sender.sendMessage(style.heading(config.message("help.faq-title")));
         sender.sendMessage(style.text(config.message("help.faq-menu")));
         sender.sendMessage(style.text(config.message("help.faq-local")));
-        sender.sendMessage(style.text(config.message("help.faq-cloud")));
+        sender.sendMessage(style.helpLine(config.message("help.faq-cloud")));
     }
 
     private void sections(CommandSender sender, PluginConfig config, int number) {
@@ -165,12 +170,33 @@ final class FaqCommand implements TabExecutor {
         var page = Page.of(questions, number, config.pageSize());
         for (var entry : page.items()) {
             sender.sendMessage(style.text(entry.question()));
-            sender.sendMessage(style.text("  " + config.message("admin.unanswered-info",
+            sender.sendMessage(style.text(config.message("admin.unanswered-info",
                 "count", Long.toString(entry.count()),
                 "world", entry.world().isEmpty() ? config.message("admin.global-world") : entry.world(),
-                "time", entry.lastSeen().toString())));
+                "time", LOG_TIME.format(entry.lastSeen()))));
         }
         navigation(sender, config, page, next -> "/vanilaai admin unanswered " + next);
+    }
+
+    private void attempts(CommandSender sender, PluginConfig config, int number) {
+        var style = config.style();
+        sender.sendMessage(style.heading(config.message("admin.attempts-title")));
+        if (!config.audit().enabled()) {
+            sender.sendMessage(style.text(config.message("admin.attempts-disabled")));
+            return;
+        }
+        var entries = plugin.attempts();
+        if (entries.isEmpty()) {
+            sender.sendMessage(style.text(config.message("admin.attempts-empty")));
+            return;
+        }
+        var page = Page.of(entries, number, config.pageSize());
+        for (var entry : page.items()) {
+            sender.sendMessage(style.text(config.message("admin.attempt-info", "player", entry.player(),
+                "time", LOG_TIME.format(entry.time()), "reason", config.message(entry.reason().messageKey()))));
+            sender.sendMessage(style.text("  " + entry.question()));
+        }
+        navigation(sender, config, page, next -> "/vanilaai admin attempts " + next);
     }
 
     private static Component backLink(PluginConfig config) {

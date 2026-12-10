@@ -1,10 +1,8 @@
 package fun.vanillaland.vanilaai;
 
 import java.io.IOException;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Comparator;
@@ -77,18 +75,8 @@ final class UnansweredQuestions {
             "last-seen", entry.lastSeen().toString())).toList();
         YamlConfiguration yaml = new YamlConfiguration();
         yaml.set("questions", rows);
-        Path temporary = Files.createTempFile(file.getParent(), "unanswered-", ".tmp");
-        try {
-            Files.writeString(temporary, yaml.saveToString());
-            try {
-                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException exception) {
-                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
-            }
-            dirty = false;
-        } finally {
-            Files.deleteIfExists(temporary);
-        }
+        PluginConfig.writeYaml(file, yaml);
+        dirty = false;
     }
 
     record Entry(String question, String world, long count, Instant lastSeen) {
