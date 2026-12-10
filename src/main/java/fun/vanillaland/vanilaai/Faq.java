@@ -19,6 +19,7 @@ import java.util.stream.Stream;
 
 final class Faq {
     private static final String LEGACY_FAQ_SHA256 = "c45aa2b656783a0184f2c1575fa7ee5689de0da540a142c4c30593e1f3502abe";
+    private static final String PRE_PUBLIC_FAQ_SHA256 = "cb78e950c0a35f539db71200721ab322262a05bd6cf1798704ef71ffb619c71e";
     private final List<Entry> entries;
     private final Map<String, Entry> byId;
     private final Map<String, Map<String, Entry>> byWorld;
@@ -39,7 +40,7 @@ final class Faq {
     static Faq load(Path file) throws IOException {
         var bundled = PluginConfig.bundledYaml("faq.yml");
         String content = Files.readString(file);
-        var yaml = PluginConfig.fingerprint(content).equals(LEGACY_FAQ_SHA256)
+        var yaml = Set.of(LEGACY_FAQ_SHA256, PRE_PUBLIC_FAQ_SHA256).contains(PluginConfig.fingerprint(content))
             ? bundled : PluginConfig.readYaml(content, file.getFileName().toString());
         List<?> rows = yaml.getList("entries");
         if (rows == null) {

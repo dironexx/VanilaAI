@@ -13,6 +13,14 @@ final class QuestionText {
         Pattern.UNICODE_CHARACTER_CLASS | Pattern.DOTALL
     );
     private static final Pattern WORD_BOUNDARY = Pattern.compile("[^\\p{L}\\p{N}]+");
+    private static final String GREETING = "(?:привет(?:ик)?|здравствуй(?:те)?|здорово|хай|доброе утро|добрый (?:день|вечер)|hello|hi)";
+    private static final String HOW_ARE_YOU = "(?:как дела|как поживаешь|как ты|как настроение)";
+    private static final Pattern GREETING_ONLY = Pattern.compile(GREETING);
+    private static final Pattern HOW_ARE_YOU_ONLY = Pattern.compile("(?:" + GREETING + " )?" + HOW_ARE_YOU);
+    private static final Pattern GREETING_PREFIX = Pattern.compile(GREETING + " (?:" + HOW_ARE_YOU + " )?");
+    private static final Pattern PUBLIC_QUESTION = Pattern.compile(
+        "(?:а )?(?:можно|разрешен(?:о|а|ы)?|запрещен(?:о|а|ы)?|как|где|куда|когда|сколько|кто|что|какие|зачем|почему) .+"
+    );
     private static final Pattern UNSPECIFIED_BUILDING = Pattern.compile(
         "(?:а )?(?:(?:тут|здесь) )?(?:можно|разрешено)(?: ли)? (?:(?:тут|здесь) )?строить(?: (?:тут|здесь))?"
     );
@@ -89,6 +97,42 @@ final class QuestionText {
 
     static int length(String value) {
         return value.codePointCount(0, value.length());
+    }
+
+    static SmallTalk smallTalk(String normalized) {
+        if (GREETING_ONLY.matcher(normalized).matches()) {
+            return SmallTalk.GREETING;
+        }
+        if (HOW_ARE_YOU_ONLY.matcher(normalized).matches()) {
+            return SmallTalk.HOW_ARE_YOU;
+        }
+        return switch (normalized) {
+            case "спасибо", "спасибо за помощь", "спасибо большое", "большое спасибо", "благодарю", "спс" -> SmallTalk.THANKS;
+            default -> null;
+        };
+    }
+
+    static String withoutGreeting(String normalized) {
+        var greeting = GREETING_PREFIX.matcher(normalized);
+        return greeting.lookingAt() ? normalized.substring(greeting.end()) : normalized;
+    }
+
+    static boolean publicQuestion(String normalized) {
+        return PUBLIC_QUESTION.matcher(normalized).matches();
+    }
+
+    enum SmallTalk {
+        GREETING("greeting"), HOW_ARE_YOU("how-are-you"), THANKS("thanks");
+
+        private final String key;
+
+        SmallTalk(String key) {
+            this.key = key;
+        }
+
+        String key() {
+            return key;
+        }
     }
 
     static boolean unspecifiedBuilding(String question) {

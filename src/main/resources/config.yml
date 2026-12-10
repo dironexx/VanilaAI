@@ -3,6 +3,10 @@ chat:
   triggers: ['!Ванилла', '!Ванила', '!Vanilla', '!Vanila']
   accept-without-exclamation: true
   question-max-length: 240
+  public-faq:
+    # Узнаваемые вопросы в общем чате получают личный ответ из справочника.
+    enabled: true
+    cooldown-seconds: 10
 
 style:
   title: 'VanillaLand'
@@ -44,6 +48,10 @@ cloudflare:
   max-candidates: 10
   timeout-seconds: 12 # Общее время на основной и резервный запрос.
   cooldown-seconds: 5
+  limits:
+    # На весь сервер, включая проверки админов и вызовы запасных моделей.
+    requests-per-minute: 20
+    max-in-flight: 2
   fallback:
     enabled: true
     primary-timeout-seconds: 7

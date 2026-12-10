@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.IntFunction;
+import java.util.stream.Stream;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import org.bukkit.command.Command;
@@ -33,7 +34,7 @@ final class FaqCommand implements TabExecutor {
             return true;
         }
         if (args.length == 0 || !ADMIN_COMMANDS.contains(args[0].toLowerCase(Locale.ROOT))) {
-            plugin.notice(sender, "admin.command-help");
+            adminHelp(sender);
             return true;
         }
         return execute(sender, args);
@@ -51,6 +52,7 @@ final class FaqCommand implements TabExecutor {
         PluginConfig config = plugin.settings();
         switch (action) {
             case "page" -> sections(sender, config, requestedPage(args, 1));
+            case "help" -> faqHelp(sender, config);
             case "section" -> section(sender, config, args);
             case "show" -> show(sender, config, args);
             case "status" -> plugin.cloudflareStatus(sender);
@@ -58,20 +60,14 @@ final class FaqCommand implements TabExecutor {
             case "reload" -> plugin.reloadSettings(sender);
             case "test" -> plugin.ask(sender, String.join(" ", Arrays.copyOfRange(args, 1, args.length)), true);
             case "unanswered" -> unanswered(sender, config, requestedPage(args, 1));
-            default -> {
-                if (sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION)) {
-                    plugin.notice(sender, "admin.command-help");
-                } else {
-                    sections(sender, config, 1);
-                }
-            }
+            default -> faqHelp(sender, config);
         }
         return true;
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        return completeAdmin(sender, args);
+        return sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION) ? completeAdmin(sender, args) : completeFaq(sender, args);
     }
 
     List<String> completeAdmin(CommandSender sender, String[] args) {
@@ -79,7 +75,29 @@ final class FaqCommand implements TabExecutor {
             return List.of();
         }
         String search = args[0].toLowerCase(Locale.ROOT);
-        return ADMIN_COMMANDS.stream().filter(option -> option.startsWith(search)).toList();
+        return Stream.concat(Stream.of("help"), ADMIN_COMMANDS.stream()).filter(option -> option.startsWith(search)).toList();
+    }
+
+    List<String> completeFaq(CommandSender sender, String[] args) {
+        return args.length == 1 && sender.hasPermission(VanilaAiPlugin.USE_PERMISSION)
+            && "help".startsWith(args[0].toLowerCase(Locale.ROOT)) ? List.of("help") : List.of();
+    }
+
+    private void adminHelp(CommandSender sender) {
+        PluginConfig config = plugin.settings();
+        var style = config.style();
+        sender.sendMessage(style.heading(config.message("help.admin-title")));
+        for (String action : ADMIN_COMMANDS) {
+            sender.sendMessage(style.text(config.message("help.admin-" + action)));
+        }
+    }
+
+    private static void faqHelp(CommandSender sender, PluginConfig config) {
+        var style = config.style();
+        sender.sendMessage(style.heading(config.message("help.faq-title")));
+        sender.sendMessage(style.text(config.message("help.faq-menu")));
+        sender.sendMessage(style.text(config.message("help.faq-local")));
+        sender.sendMessage(style.text(config.message("help.faq-cloud")));
     }
 
     private void sections(CommandSender sender, PluginConfig config, int number) {

@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
@@ -20,8 +21,9 @@ import org.bukkit.configuration.file.YamlConfiguration;
 
 record PluginConfig(
     Set<String> chatTriggers, String firstTrigger, int questionLimit,
+    PublicFaq publicFaq,
     boolean fuzzyMatching, int pageSize, int unansweredLimit, int cacheSeconds, int cacheLimit,
-    History history, boolean playerContextEnabled, Cloudflare cloudflare, ChatStyle style, Map<String, String> messages,
+    History history, boolean playerContextEnabled, Cloudflare cloudflare, ChatStyle style, Messages messages,
     Faq faq, String prompt
 ) {
     static final String FAQ_PLACEHOLDER = "{{FAQ_ENTRIES_JSON}}";
@@ -37,9 +39,11 @@ record PluginConfig(
         Map.of("id", "@cf/zai-org/glm-4.7-flash", "thinking", false, "max-tokens", 192)
     );
     private static final List<String> SETTINGS_WITH_DEFAULTS = List.of(
-        "chat.accept-without-exclamation", "history.enabled", "history.max-turns", "history.idle-minutes",
+        "chat.accept-without-exclamation", "chat.public-faq.enabled", "chat.public-faq.cooldown-seconds",
+        "history.enabled", "history.max-turns", "history.idle-minutes",
         "player-context.enabled", "cloudflare.thinking",
-        "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS
+        "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS,
+        "cloudflare.limits.requests-per-minute", "cloudflare.limits.max-in-flight"
     );
     private static final List<String> NEW_MESSAGES = List.of(
         "answers.clarify", "answers.clarify-context", "answers.one-question", "answers.unknown-mod", "answers.no-file-access",
@@ -48,13 +52,16 @@ record PluginConfig(
         "admin.test-history-yes", "admin.test-history-no", "admin.test-failure-timeout", "admin.test-failure-quota",
         "admin.test-failure-id", "admin.test-failure-unavailable", "answers.not-configured", "admin.no-permission",
         "admin.status-configured", "admin.status-missing", "admin.status-disabled", "admin.status-last-failure",
-        "admin.test-failure-config", "admin.test-failure-auth", "admin.test-failure-network", "admin.test-failure-rate"
+        "admin.test-failure-config", "admin.test-failure-auth", "admin.test-failure-network", "admin.test-failure-rate",
+        "answers.cloud-busy", "answers.cloud-quota", "admin.status-limits", "admin.test-failure-local-limit",
+        "help.player-title", "help.player-question", "help.player-chat", "help.player-faq", "help.player-auto", "help.player-admin",
+        "help.faq-title", "help.faq-menu", "help.faq-local", "help.faq-cloud", "help.admin-title", "help.admin-status",
+        "help.admin-check", "help.admin-test", "help.admin-reload", "help.admin-unanswered"
     );
     private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.of(
         "answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq.",
         "chat.help", "Задай вопрос: /vanilaai <вопрос> или {trigger} <вопрос>.",
         "admin.test-usage", "/faq test <вопрос>",
-        "admin.command-help", "Команды: /faq, /faq reload, /faq test <вопрос>, /faq unanswered [страница].",
         "menu.not-found", "Эта запись сейчас недоступна. Открой /faq."
     );
     private static final String REQUIRED_MESSAGES = """
@@ -63,7 +70,7 @@ record PluginConfig(
         chat.help chat.no-permission chat.question-too-long chat.busy chat.cooldown
         menu.sections menu.open-faq-hover menu.open-section-hover menu.show-answer-hover menu.open-link-hover
         menu.back menu.previous menu.next menu.page menu.empty menu.not-found
-        admin.reload-ok admin.reload-failed admin.test-usage admin.command-help admin.test-title admin.test-result
+        admin.reload-ok admin.reload-failed admin.test-usage admin.test-title admin.test-result
         admin.api-yes admin.api-no admin.source-exact admin.source-typo admin.source-cache admin.source-model
         admin.source-unavailable admin.source-invalid admin.source-limited admin.source-reloaded
         admin.unanswered-title admin.unanswered-empty admin.unanswered-info admin.global-world
@@ -95,14 +102,10 @@ record PluginConfig(
             firstTrigger = firstTrigger.substring(1);
         }
 
-        if (settings.isSet("history") && !settings.isConfigurationSection("history")) {
-            throw new IllegalArgumentException("history должен быть разделом настроек");
-        }
-        if (settings.isSet("player-context") && !settings.isConfigurationSection("player-context")) {
-            throw new IllegalArgumentException("player-context должен быть разделом настроек");
-        }
-        if (settings.isSet("cloudflare.fallback") && !settings.isConfigurationSection("cloudflare.fallback")) {
-            throw new IllegalArgumentException("cloudflare.fallback должен быть разделом настроек");
+        for (String path : List.of("history", "player-context", "chat.public-faq", "cloudflare.fallback", "cloudflare.limits")) {
+            if (settings.isSet(path) && !settings.isConfigurationSection(path)) {
+                throw new IllegalArgumentException(path + " должен быть разделом настроек");
+            }
         }
         if (OLD_DEFAULT_RESERVES.equals(settings.getList(FALLBACK_MODELS))) {
             settings.set(FALLBACK_MODELS, defaults.getList(FALLBACK_MODELS));
@@ -119,6 +122,7 @@ record PluginConfig(
         return new PluginConfig(
             Set.copyOf(normalizedTriggers), firstTrigger,
             integer(settings, "chat.question-max-length", 20, 512),
+            new PublicFaq(bool(settings, "chat.public-faq.enabled"), integer(settings, "chat.public-faq.cooldown-seconds", 1, 300)),
             bool(settings, "faq.fuzzy-matching"), integer(settings, "faq.page-size", 1, 12),
             integer(settings, "faq.unanswered-limit", 1, 2000),
             integer(settings, "cache.ttl-seconds", 0, 3600), integer(settings, "cache.max-entries", 1, 4096),
@@ -175,11 +179,15 @@ record PluginConfig(
     }
 
     String message(String key, String... values) {
-        String message = messages.get(key);
+        String message = messages.text().get(key);
         for (int index = 0; index < values.length; index += 2) {
             message = message.replace("{" + values[index] + "}", values[index + 1]);
         }
         return message;
+    }
+
+    List<String> smallTalk(QuestionText.SmallTalk kind) {
+        return messages.smallTalk().get(kind);
     }
 
     private static Cloudflare cloudflare(YamlConfiguration config) {
@@ -213,7 +221,9 @@ record PluginConfig(
         }
         return new Cloudflare(enabled, account, token, model, number.doubleValue(),
             integer(config, "cloudflare.max-candidates", 1, 24), integer(config, "cloudflare.timeout-seconds", 1, 60),
-            integer(config, "cloudflare.cooldown-seconds", 5, 300), fallback(config, model));
+            integer(config, "cloudflare.cooldown-seconds", 5, 300), fallback(config, model),
+            new Limits(integer(config, "cloudflare.limits.requests-per-minute", 1, 600),
+                integer(config, "cloudflare.limits.max-in-flight", 1, 50)));
     }
 
     private static Fallback fallback(YamlConfiguration config, Model primary) {
@@ -254,7 +264,7 @@ record PluginConfig(
         return effort;
     }
 
-    private static Map<String, String> readMessages(Path file) throws IOException {
+    private static Messages readMessages(Path file) throws IOException {
         YamlConfiguration yaml = readYaml(file);
         var defaults = bundledYaml("messages.yml");
         Map<String, String> messages = new HashMap<>();
@@ -270,7 +280,16 @@ record PluginConfig(
             int limit = key.startsWith("answers.") ? ANSWER_LIMIT : 300;
             messages.put(key, line(yaml.get(key, defaults.get(key)), "messages.yml: " + key, limit));
         }
-        return Map.copyOf(messages);
+        Map<QuestionText.SmallTalk, List<String>> smallTalk = new EnumMap<>(QuestionText.SmallTalk.class);
+        for (var kind : QuestionText.SmallTalk.values()) {
+            String key = "small-talk." + kind.key();
+            Object value = yaml.get(key, defaults.get(key));
+            if (!(value instanceof List<?> replies) || replies.isEmpty()) {
+                throw new IllegalArgumentException("messages.yml: " + key + " должен содержать список ответов");
+            }
+            smallTalk.put(kind, replies.stream().map(reply -> line(reply, "messages.yml: " + key, ANSWER_LIMIT)).toList());
+        }
+        return new Messages(Map.copyOf(messages), Map.copyOf(smallTalk));
     }
 
     static YamlConfiguration readYaml(Path file) throws IOException {
@@ -338,6 +357,12 @@ record PluginConfig(
         return TextColor.fromHexString(hex);
     }
 
+    private record Messages(Map<String, String> text, Map<QuestionText.SmallTalk, List<String>> smallTalk) {
+    }
+
+    record PublicFaq(boolean enabled, int cooldownSeconds) {
+    }
+
     record History(boolean enabled, int turns, int idleMinutes) {
     }
 
@@ -350,8 +375,11 @@ record PluginConfig(
     record Fallback(int primaryTimeoutSeconds, List<Model> models) {
     }
 
+    record Limits(int requestsPerMinute, int maxInFlight) {
+    }
+
     record Cloudflare(boolean enabled, String account, String token, Model model, double temperature,
-                      int candidates, int timeoutSeconds, int cooldownSeconds, Fallback fallback) {
+                      int candidates, int timeoutSeconds, int cooldownSeconds, Fallback fallback, Limits limits) {
         boolean available() {
             return enabled && !account.isEmpty() && !token.isEmpty();
         }

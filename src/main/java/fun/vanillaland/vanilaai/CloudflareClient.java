@@ -13,8 +13,10 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -49,6 +51,7 @@ final class CloudflareClient {
     private static final long BACKUP_PAUSE = TimeUnit.SECONDS.toNanos(30);
     private final HttpClient client;
     private final ConcurrentMap<String, Long> pausedBackups = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, CloudflareTraffic> accountTraffic = new ConcurrentHashMap<>();
 
     CloudflareClient() {
         this(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build());
@@ -61,6 +64,24 @@ final class CloudflareClient {
     CompletableFuture<Selection> choose(PluginConfig.Cloudflare config, String prompt, String question,
                                         List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue,
                                         JsonObject playerContext, BooleanSupplier canContinue) {
+        CloudflareTraffic traffic = accountTraffic.computeIfAbsent(config.account().toLowerCase(Locale.ROOT), id -> new CloudflareTraffic());
+        Failure blocked = traffic.begin(config.limits(), Instant.now());
+        if (blocked != null) {
+            return CompletableFuture.completedFuture(new Selection(null, false, blocked, null, false));
+        }
+        try {
+            return chooseWithPermit(config, prompt, question, candidates, dialogue, playerContext, canContinue, traffic)
+                .whenComplete((selection, error) -> traffic.finish());
+        } catch (RuntimeException | Error error) {
+            traffic.finish();
+            throw error;
+        }
+    }
+
+    private CompletableFuture<Selection> chooseWithPermit(PluginConfig.Cloudflare config, String prompt, String question,
+                                                          List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue,
+                                                          JsonObject playerContext, BooleanSupplier canContinue,
+                                                          CloudflareTraffic traffic) {
         long start = System.nanoTime();
         long totalBudget = TimeUnit.SECONDS.toNanos(config.timeoutSeconds());
         List<PluginConfig.Model> backups = config.fallback().models();
@@ -68,7 +89,7 @@ final class CloudflareClient {
             TimeUnit.SECONDS.toNanos(config.fallback().primaryTimeoutSeconds()), totalBudget * 3 / 4);
         JsonArray messages = messages(prompt, question, candidates, dialogue, playerContext);
         Set<String> allowed = candidates.stream().map(Faq.Entry::id).collect(Collectors.toUnmodifiableSet());
-        CompletableFuture<Selection> selection = request(config, config.model(), messages, allowed, primaryBudget)
+        CompletableFuture<Selection> selection = request(config, config.model(), messages, allowed, primaryBudget, traffic)
             .thenCompose(primary -> {
                 if (!primary.canFallback() || !canContinue.getAsBoolean()) {
                     return CompletableFuture.completedFuture(primary.selected(false, null));
@@ -78,7 +99,11 @@ final class CloudflareClient {
                 if (backup == null || remaining <= 0) {
                     return CompletableFuture.completedFuture(primary.selected(false, null));
                 }
-                return request(config, backup, messages, allowed, remaining).thenApply(retry -> {
+                Failure busy = traffic.reserveAttempt(config.limits(), Instant.now());
+                if (busy != null) {
+                    return CompletableFuture.completedFuture(new Selection(null, false, busy, primary.failure(), true));
+                }
+                return request(config, backup, messages, allowed, remaining, traffic).thenApply(retry -> {
                     if (retry.canFallback() && canContinue.getAsBoolean()) {
                         pausedBackups.put(backup.id(), System.nanoTime());
                     }
@@ -86,7 +111,7 @@ final class CloudflareClient {
                 });
             });
         long remaining = Math.max(1, totalBudget - (System.nanoTime() - start));
-        return selection.completeOnTimeout(new Selection(null, false, Failure.TIMEOUT, null), remaining, TimeUnit.NANOSECONDS);
+        return selection.completeOnTimeout(new Selection(null, false, Failure.TIMEOUT, null, true), remaining, TimeUnit.NANOSECONDS);
     }
 
     private PluginConfig.Model nextBackup(List<PluginConfig.Model> backups) {
@@ -99,7 +124,7 @@ final class CloudflareClient {
     }
 
     private CompletableFuture<Attempt> request(PluginConfig.Cloudflare config, PluginConfig.Model model,
-                                               JsonArray messages, Set<String> allowed, long budget) {
+                                                JsonArray messages, Set<String> allowed, long budget, CloudflareTraffic traffic) {
         var uri = URI.create("https://api.cloudflare.com/client/v4/accounts/" + config.account() + "/ai/run");
         HttpRequest request = HttpRequest.newBuilder(uri)
             .timeout(Duration.ofNanos(budget))
@@ -119,6 +144,7 @@ final class CloudflareClient {
                 }
                 Failure failure = responseFailure(response.statusCode(), response.body());
                 if (failure != null) {
+                    traffic.observe(failure, Instant.now(), response.headers().firstValue("Retry-After").orElse(null));
                     return new Attempt(null, failure);
                 }
                 String id = acceptedId(response.body(), allowed);
@@ -304,7 +330,7 @@ final class CloudflareClient {
         pausedBackups.clear();
     }
 
-    record Selection(String id, boolean fallback, Failure failure, Failure primaryFailure) {
+    record Selection(String id, boolean fallback, Failure failure, Failure primaryFailure, boolean apiUsed) {
         boolean unavailable() {
             return failure != null && failure != Failure.INVALID_REPLY;
         }
@@ -319,7 +345,7 @@ final class CloudflareClient {
         QUOTA("admin.test-failure-quota"), MODEL_UNAVAILABLE("admin.test-failure-unavailable"),
         UNAVAILABLE("admin.test-failure-unavailable"), NOT_CONFIGURED("admin.test-failure-config"),
         AUTHORIZATION("admin.test-failure-auth"), NETWORK("admin.test-failure-network"),
-        RATE_LIMIT("admin.test-failure-rate");
+        RATE_LIMIT("admin.test-failure-rate"), LOCAL_LIMIT("admin.test-failure-local-limit");
 
         private final String messageKey;
 
@@ -339,7 +365,7 @@ final class CloudflareClient {
         }
 
         Selection selected(boolean fallback, Failure primaryFailure) {
-            return new Selection(id, fallback, failure, primaryFailure);
+            return new Selection(id, fallback, failure, primaryFailure, true);
         }
     }
 }

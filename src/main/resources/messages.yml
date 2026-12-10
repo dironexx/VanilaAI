@@ -17,6 +17,8 @@ answers:
   invalid-response: 'Не получилось подобрать ответ. Попробуй переформулировать вопрос.'
   unavailable: 'Помощник временно недоступен. Справочник: /vanilaai faq.'
   not-configured: 'Облачные ответы ещё не настроены. Справочник: /vanilaai faq.'
+  cloud-busy: 'Сейчас много запросов. Попробуй чуть позже. Справочник: /vanilaai faq.'
+  cloud-quota: 'Дневной лимит облачных ответов закончился. Справочник: /vanilaai faq.'
   reloaded-during-request: 'Справочник обновился. Задай вопрос ещё раз.'
 
 chat:
@@ -25,6 +27,37 @@ chat:
   question-too-long: 'Вопрос должен быть не длиннее {limit} символов.'
   busy: 'Я ещё подбираю ответ на твой предыдущий вопрос.'
   cooldown: 'Следующий запрос можно отправить через {seconds} сек.'
+
+small-talk:
+  greeting:
+    - 'Привет! Чем помочь?'
+    - 'Привет! Что хочешь узнать?'
+    - 'Привет! Можешь спросить меня про сервер.'
+  how-are-you:
+    - 'Привет! Всё хорошо. А у тебя?'
+    - 'Привет! Всё в порядке. Как у тебя дела?'
+    - 'Всё хорошо, спасибо, что спросил!'
+  thanks:
+    - 'Пожалуйста!'
+    - 'Рад помочь!'
+
+help:
+  player-title: 'Помощник игроку'
+  player-question: '/vanilaai <вопрос> — задать вопрос.'
+  player-chat: '{trigger}, <вопрос> — обратиться ко мне в чате.'
+  player-faq: '/vanilaai faq — справочник. /vanilaai faq help — как им пользоваться.'
+  player-auto: 'На знакомые вопросы в общем чате отвечаю тебе лично из справочника.'
+  player-admin: '/vanilaai admin help — справка для админов.'
+  faq-title: 'Как пользоваться справочником'
+  faq-menu: 'Нажми на раздел, затем на вопрос. Для перехода листай страницы.'
+  faq-local: 'Справочник — готовые ответы VanillaLand. Для него не нужен Cloudflare.'
+  faq-cloud: 'Если не нашёл вопрос, задай его через /vanilaai <вопрос>. При необходимости подключится модель.'
+  admin-title: 'Справка для админов'
+  admin-status: '/vanilaai admin status — настройки и состояние Cloudflare.'
+  admin-check: '/vanilaai admin check — проверить связь с Cloudflare.'
+  admin-test: '/vanilaai admin test <вопрос> — источник, ID ответа и время.'
+  admin-reload: '/vanilaai admin reload — перечитать настройки и FAQ.'
+  admin-unanswered: '/vanilaai admin unanswered — игровые вопросы без ответа.'
 
 menu:
   sections: 'Разделы справочника'
@@ -43,12 +76,12 @@ admin:
   reload-ok: 'Справочник и настройки обновлены. Записей: {count}.'
   reload-failed: 'Обновить настройки не удалось: {error}. Действует предыдущая версия.'
   test-usage: '/vanilaai admin test <вопрос>'
-  command-help: '/vanilaai admin: status, check, reload, test <вопрос>, unanswered.'
   no-permission: 'Для админских команд нужно право vanilaai.admin.'
   status-configured: 'Cloudflare: настройки заданы. Проверка API: /vanilaai admin check.'
   status-missing: 'Cloudflare: не заполнено — {fields}.'
   status-disabled: 'Cloudflare отключён в config.yml. Справочник работает.'
   status-last-failure: 'Последний сбой API: {reason}.'
+  status-limits: 'Лимит сервера: {requests} запросов в минуту, {parallel} одновременно.'
   test-title: 'Проверка ответа'
   test-result: 'Источник: {source} · API: {api}'
   test-details: 'ID: {id} · История: {history} · Время: {elapsed} мс · Сбой: {reason}'
@@ -63,6 +96,7 @@ admin:
   test-failure-auth: 'Cloudflare отклонил ключ или доступ к аккаунту'
   test-failure-network: 'нет соединения с Cloudflare'
   test-failure-rate: 'ограничение частоты запросов Cloudflare'
+  test-failure-local-limit: 'локальный лимит запросов сервера'
   api-yes: 'использован'
   api-no: 'не использован'
   source-exact: 'точное совпадение в FAQ'

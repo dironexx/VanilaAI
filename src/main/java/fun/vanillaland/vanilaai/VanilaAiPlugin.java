@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,6 +34,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     private static final List<String> RESOURCES = List.of("config.yml", "messages.yml", "faq.yml", "system-prompt.txt");
 
     private final Map<String, RequestSlot> requests = new HashMap<>();
+    private final Map<UUID, Long> publicFaqReplies = new HashMap<>();
+    private final Map<QuestionText.SmallTalk, Integer> smallTalkPosition = new EnumMap<>(QuestionText.SmallTalk.class);
     private final LinkedHashMap<CacheKey, CachedId> cache = new LinkedHashMap<>(16, 0.75f, true);
     private final ConversationHistory history = new ConversationHistory();
     private volatile PluginConfig config;
@@ -66,29 +69,30 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var faqHandler = new FaqCommand(this);
         var askCommand = Objects.requireNonNull(getCommand("vanilaai"));
         askCommand.setExecutor((sender, command, label, arguments) -> {
-            if (arguments.length > 0) {
-                String action = arguments[0].toLowerCase(Locale.ROOT);
-                if (action.equals("faq")) {
-                    return faqHandler.execute(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
-                }
-                if (action.equals("admin")) {
-                    return faqHandler.executeAdmin(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
-                }
+            if (arguments.length == 0 || arguments[0].equalsIgnoreCase("help")) {
+                playerHelp(sender);
+                return true;
+            }
+            String action = arguments[0].toLowerCase(Locale.ROOT);
+            if (action.equals("faq")) {
+                return faqHandler.execute(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
+            }
+            if (action.equals("admin")) {
+                return faqHandler.executeAdmin(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
             }
             ask(sender, String.join(" ", arguments), false);
-            if (arguments.length == 0 && sender.hasPermission(ADMIN_PERMISSION)) {
-                notice(sender, "admin.command-help");
-            }
             return true;
         });
         askCommand.setTabCompleter((sender, command, alias, arguments) -> {
             if (arguments.length <= 1) {
                 String prefix = arguments.length == 0 ? "" : arguments[0].toLowerCase(Locale.ROOT);
-                List<String> children = sender.hasPermission(ADMIN_PERMISSION) ? List.of("faq", "admin") : List.of("faq");
+                List<String> children = sender.hasPermission(ADMIN_PERMISSION) ? List.of("help", "faq", "admin") : List.of("help", "faq");
                 return children.stream().filter(child -> child.startsWith(prefix)).toList();
             }
-            return arguments[0].equalsIgnoreCase("admin")
-                ? faqHandler.completeAdmin(sender, Arrays.copyOfRange(arguments, 1, arguments.length)) : List.of();
+            if (arguments[0].equalsIgnoreCase("admin")) {
+                return faqHandler.completeAdmin(sender, Arrays.copyOfRange(arguments, 1, arguments.length));
+            }
+            return arguments[0].equalsIgnoreCase("faq") ? faqHandler.completeFaq(sender, Arrays.copyOfRange(arguments, 1, arguments.length)) : List.of();
         });
         var faqCommand = Objects.requireNonNull(getCommand("faq"));
         faqCommand.setExecutor(faqHandler);
@@ -111,24 +115,64 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             cloudflare.close();
         }
         requests.clear();
+        publicFaqReplies.clear();
+        smallTalkPosition.clear();
         cache.clear();
         history.clear();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
+        PluginConfig current = config;
         String message = PlainTextComponentSerializer.plainText().serialize(event.message());
-        String question = QuestionText.afterTrigger(message, config.chatTriggers());
+        String question = QuestionText.afterTrigger(message, current.chatTriggers());
+        Player player = event.getPlayer();
         if (question == null) {
+            if (current.publicFaq().enabled() && QuestionText.length(message) <= current.questionLimit()) {
+                String normalized = QuestionText.withoutGreeting(QuestionText.normalize(message));
+                if (QuestionText.publicQuestion(normalized)) {
+                    onServerThread(() -> answerPublicFaq(player, normalized));
+                }
+            }
             return;
         }
         event.setCancelled(true);
-        Player player = event.getPlayer();
         onServerThread(() -> {
             if (player.isOnline()) {
                 ask(player, question, false);
             }
         });
+    }
+
+    private void answerPublicFaq(Player player, String normalized) {
+        PluginConfig current = config;
+        if (!current.publicFaq().enabled() || !player.isOnline() || !player.hasPermission(USE_PERMISSION)) {
+            return;
+        }
+        long now = System.nanoTime();
+        long cooldown = TimeUnit.SECONDS.toNanos(current.publicFaq().cooldownSeconds());
+        UUID id = player.getUniqueId();
+        Long last = publicFaqReplies.get(id);
+        if (last != null && now - last < cooldown) {
+            return;
+        }
+        String world = world(player);
+        Instant time = Instant.now();
+        Faq.Entry entry = current.faq().exact(normalized, world, time);
+        ResolutionSource source = ResolutionSource.EXACT;
+        if (entry == null && current.fuzzyMatching()) {
+            entry = current.faq().typo(normalized, world, time);
+            source = ResolutionSource.TYPO;
+        }
+        if (entry == null) {
+            return;
+        }
+        publicFaqReplies.values().removeIf(used -> now - used >= cooldown);
+        publicFaqReplies.put(id, now);
+        var previous = history.current(id, world, time, current);
+        // В историю попадает формулировка из FAQ, а не текст сообщения из общего чата.
+        var question = new Question(entry.question(), new CacheKey(world, normalized), id, previous, false, now);
+        selected(player, current, question, Reply.local(entry.answer(), entry.id(), source, false), time);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -161,12 +205,24 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             return;
         }
 
+        QuestionText.SmallTalk smallTalk = QuestionText.smallTalk(normalized);
+        if (smallTalk == null) {
+            normalized = QuestionText.withoutGreeting(normalized);
+        }
         String world = world(sender);
         Instant time = Instant.now();
         Player inGame = sender instanceof Player player ? player : null;
         UUID player = inGame == null ? null : inGame.getUniqueId();
         var previous = history.current(player, world, time, current);
         var request = new Question(question, new CacheKey(world, normalized), player, previous, test, started);
+
+        if (smallTalk != null) {
+            List<String> replies = current.smallTalk(smallTalk);
+            int index = smallTalkPosition.getOrDefault(smallTalk, 0) % replies.size();
+            smallTalkPosition.put(smallTalk, (index + 1) % replies.size());
+            result(sender, current, request, Reply.local(replies.get(index), smallTalk.name(), ResolutionSource.READY, false));
+            return;
+        }
 
         String shortcut = QuestionText.readyReply(normalized);
         if (shortcut != null) {
@@ -265,6 +321,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             return;
         }
         notice(sender, "admin.status-configured");
+        notice(sender, "admin.status-limits", "requests", Integer.toString(settings.limits().requestsPerMinute()),
+            "parallel", Integer.toString(settings.limits().maxInFlight()));
         if (lastCloudFailure != null) {
             notice(sender, "admin.status-last-failure", "reason", config.message(lastCloudFailure.messageKey()));
         }
@@ -351,8 +409,14 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         lastCloudFailure = error != null ? CloudflareClient.Failure.UNAVAILABLE : selection.failure();
         if (error != null || selection.unavailable()) {
             var failure = error != null ? CloudflareClient.Failure.UNAVAILABLE : selection.diagnosticFailure();
-            result(sender, current, question, new Reply(current.message("answers.unavailable"), null,
-                ResolutionSource.UNAVAILABLE, true, continued, failure));
+            String key = switch (failure) {
+                case LOCAL_LIMIT, RATE_LIMIT -> "answers.cloud-busy";
+                case QUOTA -> "answers.cloud-quota";
+                default -> "answers.unavailable";
+            };
+            ResolutionSource source = key.equals("answers.unavailable") ? ResolutionSource.UNAVAILABLE : ResolutionSource.LIMITED;
+            result(sender, current, question, new Reply(current.message(key), null, source,
+                error != null || selection.apiUsed(), continued, failure));
             return;
         }
         Instant time = Instant.now();
@@ -479,6 +543,25 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     void notice(CommandSender sender, String key, String... values) {
         sender.sendMessage(config.style().notice(config.message(key, values)));
+    }
+
+    private void playerHelp(CommandSender sender) {
+        if (!sender.hasPermission(USE_PERMISSION) && !sender.hasPermission(ADMIN_PERMISSION)) {
+            notice(sender, "chat.no-permission");
+            return;
+        }
+        PluginConfig current = config;
+        var style = current.style();
+        sender.sendMessage(style.heading(current.message("help.player-title")));
+        sender.sendMessage(style.text(current.message("help.player-question")));
+        sender.sendMessage(style.text(current.message("help.player-chat", "trigger", current.firstTrigger())));
+        sender.sendMessage(style.text(current.message("help.player-faq")));
+        if (current.publicFaq().enabled()) {
+            sender.sendMessage(style.text(current.message("help.player-auto")));
+        }
+        if (sender.hasPermission(ADMIN_PERMISSION)) {
+            sender.sendMessage(style.text(current.message("help.player-admin")));
+        }
     }
 
     PluginConfig settings() {
