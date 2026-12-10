@@ -1,8 +1,5 @@
 package fun.vanillaland.vanilaai;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
@@ -11,18 +8,36 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.bukkit.configuration.file.YamlConfiguration;
 
 final class Faq {
-    private static final String LEGACY_FAQ_SHA256 = "c45aa2b656783a0184f2c1575fa7ee5689de0da540a142c4c30593e1f3502abe";
-    private static final String PRE_PUBLIC_FAQ_SHA256 = "cb78e950c0a35f539db71200721ab322262a05bd6cf1798704ef71ffb619c71e";
-    private static final String PRE_LOCATION_ALIASES_SHA256 = "b187b0af018c9633e61d18f5a32d8ffff75b812e8f02f7716a1f7e0ab03940ec";
-    private static final String PRE_CASE_ANSWERS_SHA256 = "1ce98a64d0fd5042e16785482ebd30507ce9d0870172cd9efc05b13084502049";
+    private static final Set<String> OLD_FAQS = Set.of(
+        "c45aa2b656783a0184f2c1575fa7ee5689de0da540a142c4c30593e1f3502abe",
+        "cb78e950c0a35f539db71200721ab322262a05bd6cf1798704ef71ffb619c71e",
+        "b187b0af018c9633e61d18f5a32d8ffff75b812e8f02f7716a1f7e0ab03940ec",
+        "1ce98a64d0fd5042e16785482ebd30507ce9d0870172cd9efc05b13084502049",
+        "70ae18bd9ca26fed759ac3be1bfc73a51be43cbe6c9dfc34811d6281462b944e"
+    );
+    // Эти значения нужны для обновления изменённых FAQ, созданных до появления снимка поставки.
+    private static final Map<String, Map<?, ?>> PREVIOUS_ACCOUNT_CARDS = Map.of(
+        "punishment_evasion", Map.of(
+            "aliases", List.of("Что будет за обход бана?", "Можно зайти с твинка после бана?"),
+            "answer", "При обходе наказания срок на основном аккаунте удваивается, а все использованные альтернативные аккаунты и IP-адреса блокируются бессрочно."
+        ),
+        "account_ownership", Map.of(
+            "question", "Можно ли иметь второй аккаунт или дать кому-то свой?",
+            "aliases", List.of("Можно ли играть с двух аккаунтов?", "Разрешены ли твинки?", "Можно дать аккаунт другу?"),
+            "answer", "Владелец отвечает за все действия с аккаунтом. Владение и использование твинков, а также передача аккаунта другим запрещены. Альтернативные аккаунты блокируют бессрочно. (п. 1.2)"
+        )
+    );
     private final List<Entry> entries;
     private final Map<String, Entry> byId;
     private final Map<String, Map<String, Entry>> byWorld;
@@ -40,12 +55,111 @@ final class Faq {
         this.termFrequency = Map.copyOf(frequency);
     }
 
-    static Faq load(Path file) throws IOException {
-        var bundled = PluginConfig.bundledYaml("faq.yml");
-        String content = Files.readString(file);
-        var yaml = Set.of(LEGACY_FAQ_SHA256, PRE_PUBLIC_FAQ_SHA256, PRE_LOCATION_ALIASES_SHA256, PRE_CASE_ANSWERS_SHA256)
-            .contains(PluginConfig.fingerprint(content))
-            ? bundled : PluginConfig.readYaml(content, file.getFileName().toString());
+    static Loaded load(String content, String bundled, YamlConfiguration previousDefaults) {
+        var defaults = PluginConfig.readYaml(bundled, "faq.yml");
+        String checksum = PluginConfig.fingerprint(content);
+        if (content.equals(bundled) || OLD_FAQS.contains(checksum)
+            || previousDefaults != null && checksum.equals(previousDefaults.getString("faq-sha256"))) {
+            return new Loaded(read(defaults), bundled);
+        }
+
+        var yaml = PluginConfig.readYaml(content, "faq.yml");
+        Faq existing = read(yaml);
+        var latest = indexRows(defaults);
+        var previous = previousDefaults == null ? PREVIOUS_ACCOUNT_CARDS : indexRows(previousDefaults);
+        var activeVariants = new HashMap<String, Map<String, Entry>>();
+        existing.byWorld.forEach((world, variants) -> activeVariants.put(world, new HashMap<>(variants)));
+        List<Map<?, ?>> rows = yaml.getMapList("entries");
+        List<Map<?, ?>> updated = new ArrayList<>(rows.size());
+        for (Map<?, ?> row : rows) {
+            String id = (String) row.get("id");
+            Map<?, ?> merged = mergeCard(row, latest.get(id), previous.get(id));
+            var entry = existing.byId.get(id);
+            if (!row.equals(merged) && indexCard(readEntry(merged, updated.size() + 1), entry, activeVariants)) {
+                updated.add(merged);
+            } else {
+                updated.add(row);
+            }
+        }
+        for (var entry : latest.entrySet()) {
+            String id = entry.getKey();
+            boolean newCard = previousDefaults == null ? id.equals("account_transfer") : !previous.containsKey(id);
+            if (newCard && !existing.byId.containsKey(id)) {
+                Map<?, ?> row = entry.getValue();
+                var card = readEntry(row, updated.size() + 1);
+                var used = activeVariants.getOrDefault(card.world(), Map.of());
+                List<String> aliases = card.aliases().stream().filter(alias -> !used.containsKey(QuestionText.normalize(alias))).toList();
+                if (!aliases.equals(card.aliases())) {
+                    Map<Object, Object> withFreeAliases = new LinkedHashMap<>(row);
+                    withFreeAliases.put("aliases", aliases);
+                    row = withFreeAliases;
+                    card = readEntry(row, updated.size() + 1);
+                }
+                if (indexCard(card, null, activeVariants)) {
+                    updated.add(row);
+                }
+            }
+        }
+        if (updated.equals(rows)) {
+            return new Loaded(existing, content);
+        }
+        yaml.set("entries", updated);
+        return new Loaded(read(yaml), yaml.saveToString());
+    }
+
+    private static Map<String, Map<?, ?>> indexRows(YamlConfiguration yaml) {
+        Map<String, Map<?, ?>> rows = new LinkedHashMap<>();
+        for (var row : yaml.getMapList("entries")) {
+            rows.put((String) row.get("id"), row);
+        }
+        return rows;
+    }
+
+    private static Map<?, ?> mergeCard(Map<?, ?> row, Map<?, ?> standard, Map<?, ?> previous) {
+        if (standard == null) {
+            return row;
+        }
+        Map<Object, Object> updated = new LinkedHashMap<>(row);
+        if (previous != null && Objects.equals(row.get("answer"), previous.get("answer"))) {
+            standard.forEach((key, value) -> {
+                if (Objects.equals(row.get(key), previous.get(key))) {
+                    updated.put(key, value);
+                }
+            });
+            if (row.get("aliases") instanceof List<?> customAliases && previous.get("aliases") instanceof List<?> oldAliases
+                && standard.get("aliases") instanceof List<?> latestAliases && !customAliases.equals(oldAliases)) {
+                List<Object> aliases = new ArrayList<>(customAliases);
+                aliases.removeIf(alias -> oldAliases.contains(alias) && !latestAliases.contains(alias));
+                latestAliases.stream().filter(alias -> !oldAliases.contains(alias) && !aliases.contains(alias)).forEach(aliases::add);
+                updated.put("aliases", aliases);
+            }
+        }
+        for (String field : List.of("topic", "follow-ups")) {
+            if (standard.containsKey(field)) {
+                updated.putIfAbsent(field, standard.get(field));
+            }
+        }
+        if (standard.containsKey("case-answers") && Objects.equals(updated.get("answer"), standard.get("answer"))) {
+            updated.putIfAbsent("case-answers", standard.get("case-answers"));
+        }
+        return updated;
+    }
+
+    // Сохранённая формулировка администратора имеет приоритет при совпадении в том же мире.
+    private static boolean indexCard(Entry entry, Entry replaced, Map<String, Map<String, Entry>> variants) {
+        var inWorld = variants.computeIfAbsent(entry.world(), world -> new HashMap<>());
+        if (entry.variants().stream().anyMatch(question -> inWorld.containsKey(question) && inWorld.get(question) != replaced)) {
+            return false;
+        }
+        if (replaced != null) {
+            var oldWorld = variants.get(replaced.world());
+            replaced.variants().forEach(oldWorld::remove);
+        }
+        entry.variants().forEach(question -> inWorld.put(question, entry));
+        return true;
+    }
+
+    private static Faq read(YamlConfiguration yaml) {
         List<?> rows = yaml.getList("entries");
         if (rows == null) {
             throw new IllegalArgumentException("faq.yml: ожидается список entries");
@@ -53,17 +167,11 @@ final class Faq {
         List<Entry> entries = new ArrayList<>();
         Map<String, Entry> byId = new HashMap<>();
         Map<String, Map<String, Entry>> byWorld = new HashMap<>();
-        Map<String, Map<?, ?>> defaults = new HashMap<>();
-        for (Map<?, ?> row : bundled.getMapList("entries")) {
-            if (row.get("id") instanceof String id) {
-                defaults.put(id, row);
-            }
-        }
         for (int index = 0; index < rows.size(); index++) {
             if (!(rows.get(index) instanceof Map<?, ?> fields)) {
                 throw new IllegalArgumentException("faq.yml: запись №" + (index + 1) + " должна быть объектом");
             }
-            Entry entry = readEntry(fields, defaults.getOrDefault(fields.get("id"), Map.of()), index + 1);
+            Entry entry = readEntry(fields, index + 1);
             if (byId.putIfAbsent(entry.id(), entry) != null) {
                 throw new IllegalArgumentException("faq.yml: повторяющийся ID " + entry.id());
             }
@@ -79,7 +187,7 @@ final class Faq {
         return new Faq(entries, byId, byWorld);
     }
 
-    private static Entry readEntry(Map<?, ?> fields, Map<?, ?> defaults, int index) {
+    private static Entry readEntry(Map<?, ?> fields, int index) {
         String id = PluginConfig.line(fields.get("id"), "faq.yml: ID записи №" + index, 64);
         if (!id.matches("[a-z][a-z0-9_]*")) {
             throw new IllegalArgumentException("faq.yml: ID должен состоять из строчных латинских букв, цифр и подчёркиваний");
@@ -88,15 +196,12 @@ final class Faq {
         String section = PluginConfig.line(fields.get("section"), label + "section", 60);
         String question = PluginConfig.line(fields.get("question"), label + "question", 240);
         String answer = PluginConfig.line(fields.get("answer"), label + "answer", PluginConfig.ANSWER_LIMIT);
-        Object configuredAnswers = fields.containsKey("case-answers") ? fields.get("case-answers")
-            : answer.equals(defaults.get("answer")) ? defaults.get("case-answers") : null;
-        CaseAnswers caseAnswers = readCaseAnswers(configuredAnswers, label + "case-answers", answer);
+        CaseAnswers caseAnswers = readCaseAnswers(fields.get("case-answers"), label + "case-answers", answer);
         String world = fields.containsKey("world") ? PluginConfig.line(fields.get("world"), label + "world", 100) : "";
-        Object configuredTopic = fields.containsKey("topic") ? fields.get("topic") : defaults.get("topic");
+        Object configuredTopic = fields.get("topic");
         String topic = configuredTopic == null ? id : PluginConfig.line(configuredTopic, label + "topic", 64);
         List<String> aliases = questions(fields.get("aliases"), label + "aliases");
-        Object configuredFollowUps = fields.containsKey("follow-ups") ? fields.get("follow-ups") : defaults.get("follow-ups");
-        Set<String> followUps = questions(configuredFollowUps, label + "follow-ups").stream()
+        Set<String> followUps = questions(fields.get("follow-ups"), label + "follow-ups").stream()
             .map(QuestionText::normalize).collect(Collectors.toUnmodifiableSet());
         Set<String> variants = new LinkedHashSet<>();
         variants.add(QuestionText.normalize(question));
@@ -260,7 +365,7 @@ final class Faq {
                  String world, String topic, Set<String> followUps, Instant expiresAt,
                  List<String> variants, Set<String> terms, Set<String> answerTerms) {
         String answerFor(String question) {
-            return caseAnswers == null ? answer : answerFor(CaseQuestion.intent(question), CaseQuestion.hasAmount(question));
+            return caseAnswers == null ? answer : answerFor(CaseQuestion.intentFor(question, id), CaseQuestion.hasAmount(question));
         }
 
         String answerFor(CaseQuestion.Intent intent, boolean amount) {
@@ -282,6 +387,9 @@ final class Faq {
     }
 
     private record CaseAnswers(Map<CaseQuestion.Intent, String> variants, String amountNote) {
+    }
+
+    record Loaded(Faq faq, String text) {
     }
 
     private record Scored(Entry entry, int score) {

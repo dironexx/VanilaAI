@@ -3,7 +3,6 @@ package fun.vanillaland.vanilaai;
 import com.google.gson.JsonObject;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -34,7 +33,6 @@ import org.bukkit.scheduler.BukkitTask;
 public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     static final String USE_PERMISSION = "vanilaai.use";
     static final String ADMIN_PERMISSION = "vanilaai.admin";
-    private static final List<String> RESOURCES = List.of("config.yml", "messages.yml", "faq.yml", "system-prompt.txt");
 
     private final Map<String, RequestSlot> requests = new HashMap<>();
     private final Map<UUID, Long> publicFaqReplies = new HashMap<>();
@@ -54,11 +52,6 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     public void onEnable() {
         Path directory = getDataFolder().toPath();
         try {
-            for (String resource : RESOURCES) {
-                if (Files.notExists(directory.resolve(resource))) {
-                    saveResource(resource, false);
-                }
-            }
             config = PluginConfig.load(directory);
         } catch (IOException | IllegalArgumentException exception) {
             getLogger().severe("Не удалось загрузить VanilaAI: " + exception.getMessage());

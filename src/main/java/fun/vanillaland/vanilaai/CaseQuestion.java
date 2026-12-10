@@ -25,10 +25,49 @@ final class CaseQuestion {
     private static final Pattern FOLLOW_UP = Pattern.compile("(?:а |и )?(?:какой срок|на какой срок|какое наказание|сколько банят|что делать"
         + "|куда писать|куда обратиться|как пожаловаться|что приложить к тикету)");
 
+    private static final String ACCOUNT = "(?:аккаунт\\p{L}*|акк(?:а|е|ом|и|ов|ах)?)";
+    private static final String MAIN = "(?:основ[ауеы]|основн(?:ой|ого|ом|ому|ым)(?: " + ACCOUNT + ")?)";
+    private static final String ALT = "(?:твинк\\p{L}*|мульти ?аккаунт\\p{L}*|(?:втор\\p{L}*|друг\\p{L}*|запасн\\p{L}*|альтернативн\\p{L}*) "
+        + ACCOUNT + ")";
+    private static final String BANNED = "(?:забанил[аи]?|забанен[ао]?|заблокировал[аи]?|заблокирован[ао]?|в бане|(?:получил[аи]?|дали) бан)";
+    private static final String OTHER_ACCOUNT = "(?:" + ALT + "|(?:два|двух) " + ACCOUNT + ")";
+    private static final Pattern ALT_ACCOUNT = words(OTHER_ACCOUNT);
+    private static final Pattern MAIN_BANNED = words(MAIN + " (?:(?:у меня|мне|уже|сейчас|пока) )?" + BANNED + "|" + BANNED
+        + " (?:(?:мой|мою|мне|на) )?" + MAIN);
+    private static final Pattern BAN_TIMING = words("(?:пока|если) (?:меня |я )?" + BANNED
+        + "|меня забанили|после бана|во время бана|до разбана");
+    private static final Pattern ALT_BANNED = words(ALT + " " + BANNED + "|" + BANNED + " (?:за |мой )?" + ALT);
+    private static final Pattern BAN_ENDED = words("разбанил[аи]?|бан (?:уже )?(?:истек|закончился|снят)");
+    private static final Pattern EVASION = words("(?:обход\\p{L}*|обойти|обош(?:ел|ла|ли)) (?:бан|бана|наказани[ея]|блокировк[уи])");
+    private static final String BORROWED = "(?:чуж\\p{L}* " + ACCOUNT + "|" + ACCOUNT + " (?:друга|подруги|брата|сестры))";
+    private static final Pattern ALT_ACCESS = words("(?:с|со|на|через) (?:" + ALT + "|" + BORROWED + ")");
+    private static final Pattern TRANSFER = words("(?:передач\\p{L}*|передать|давать|дать|одолжить) (?:сво\\p{L}* )?" + ACCOUNT
+        + "|(?:с|со|на|через) " + BORROWED);
+    private static final Pattern ACCOUNT_PERMISSION = words("нормально ли|это нормально|можно так|так можно");
+    private static final Pattern ACCOUNT_CAN = words("могу (?:ли )?(?:зайти|войти|играть|иметь)");
+    private static final Pattern ALT_RULE = words("(?:иметь|играть|владеть|создать|завести|использовать|зайти|войти) (?:с |со |на |через )?"
+        + OTHER_ACCOUNT + "|(?:разрешен[оаы]?|запрещен[оаы]?)(?: ли)? " + OTHER_ACCOUNT
+        + "|(?:бан\\p{L}*|забанят|блокировк\\p{L}*|наказан\\p{L}*|что будет) (?:за |на )?" + OTHER_ACCOUNT
+        + "|" + OTHER_ACCOUNT + " (?:можно|нельзя)$");
+    private static final Pattern MAIN_ACCESS = words("(?:можно|могу)(?: ли)? (?:зайти|войти|играть) (?:с |на )?" + MAIN);
+    private static final Pattern APPEAL_ACCOUNT = words("обжал\\p{L}*|апелл\\p{L}*|снять бан|разбан(?:ят|ить|иться)");
+    private static final String FOCUSED_QUESTION = "(?:что (?:будет )?с|что насчет|(?:сколько|на сколько) (?:банят|забанят|дадут бан на)) ";
+    private static final Pattern MAIN_FOCUS = words(FOCUSED_QUESTION + MAIN);
+    private static final Pattern ALT_FOCUS = words(FOCUSED_QUESTION + ALT);
+    private static final Pattern MAIN_FOLLOW_UP = Pattern.compile("(?:а |и )?(?:с |на )?" + MAIN);
+    private static final Pattern ALT_FOLLOW_UP = Pattern.compile("(?:а |и )?(?:с |на )?" + ALT);
+
     private CaseQuestion() {
     }
 
     static Match match(String question, ConversationHistory.Dialogue previous) {
+        if (outOfScope(question)) {
+            return null;
+        }
+        Match account = accountMatch(question, previous);
+        if (account != null) {
+            return account;
+        }
         if (defer(question)) {
             return null;
         }
@@ -67,8 +106,17 @@ final class CaseQuestion {
     }
 
     static String preferredRule(String question) {
-        Situation result = defer(question) ? null : situation(question);
-        return result == null || result == Situation.UNCLEAR ? null : result.id();
+        Match result = match(question, null);
+        return result == null || result.situation() == Situation.UNCLEAR ? null : result.situation().id();
+    }
+
+    static Intent intentFor(String question, String id) {
+        return switch (id) {
+            case "punishment_evasion" -> accountIntent(question, Situation.EVASION);
+            case "account_ownership" -> accountIntent(question, Situation.ALTERNATE);
+            case "account_transfer" -> accountIntent(question, Situation.TRANSFER);
+            default -> intent(question);
+        };
     }
 
     static Intent intent(String question) {
@@ -89,9 +137,70 @@ final class CaseQuestion {
     }
 
     private static boolean defer(String question) {
-        return APPEAL.matcher(question).find() || OUTSIDE_GAME.matcher(question).find()
-            || question.startsWith("что такое ") || question.startsWith("что считается ")
+        return APPEAL.matcher(question).find() || outOfScope(question);
+    }
+
+    private static boolean outOfScope(String question) {
+        return OUTSIDE_GAME.matcher(question).find() || question.startsWith("что такое ") || question.startsWith("что считается ")
             || question.startsWith("что значит ");
+    }
+
+    private static Match accountMatch(String question, ConversationHistory.Dialogue previous) {
+        if (APPEAL_ACCOUNT.matcher(question).find()) {
+            return null;
+        }
+        boolean alternate = ALT_ACCOUNT.matcher(question).find();
+        boolean transfer = TRANSFER.matcher(question).find();
+        boolean otherLogin = ALT_ACCESS.matcher(question).find();
+        boolean activeBan = !BAN_ENDED.matcher(question).find() && (MAIN_BANNED.matcher(question).find()
+            || otherLogin && BAN_TIMING.matcher(question).find());
+        if (EVASION.matcher(question).find() || activeBan && (alternate || otherLogin)
+            && (!ALT_BANNED.matcher(question).find() || otherLogin)) {
+            return new Match(Situation.EVASION, accountIntent(question, Situation.EVASION), false, false);
+        }
+        if (previous != null && Situation.EVASION.id().equals(previous.last().id())) {
+            Intent focus = accountFocus(question);
+            if (focus != null) {
+                return new Match(Situation.EVASION, focus, false, true);
+            }
+            if (FOLLOW_UP.matcher(question).matches()) {
+                return new Match(Situation.EVASION, accountIntent(question, Situation.EVASION), false, true);
+            }
+        }
+        if (transfer) {
+            return new Match(Situation.TRANSFER, accountIntent(question, Situation.TRANSFER), false, false);
+        }
+        if (!alternate || situation(question) != null
+            || !(ALT_RULE.matcher(question).find() || ALT_BANNED.matcher(question).find() || ACCOUNT_PERMISSION.matcher(question).find())) {
+            return null;
+        }
+        Intent intent = accountIntent(question, Situation.ALTERNATE);
+        return intent == null ? null : new Match(Situation.ALTERNATE, intent, false, false);
+    }
+
+    private static Intent accountIntent(String question, Situation situation) {
+        boolean alternateBanned = situation == Situation.ALTERNATE && ALT_BANNED.matcher(question).find();
+        if (alternateBanned && MAIN_ACCESS.matcher(question).find()) {
+            return Intent.MAIN_ACCOUNT;
+        }
+        if (REPORT.matcher(question).find()) {
+            return Intent.REPORT;
+        }
+        if (alternateBanned && ACCOUNT_PERMISSION.matcher(question).find()) {
+            return Intent.PENALTY;
+        }
+        if (PERMISSION.matcher(question).find() || ACCOUNT_PERMISSION.matcher(question).find() || ACCOUNT_CAN.matcher(question).find()) {
+            return Intent.PERMISSION;
+        }
+        Intent focus = situation == Situation.EVASION ? accountFocus(question) : null;
+        return focus != null ? focus : intent(question);
+    }
+
+    private static Intent accountFocus(String question) {
+        if (MAIN_FOLLOW_UP.matcher(question).matches() || MAIN_FOCUS.matcher(question).find()) {
+            return Intent.MAIN_ACCOUNT;
+        }
+        return ALT_FOLLOW_UP.matcher(question).matches() || ALT_FOCUS.matcher(question).find() ? Intent.ALT_ACCOUNT : null;
     }
 
     private static Situation situation(String question) {
@@ -116,15 +225,16 @@ final class CaseQuestion {
     }
 
     enum Intent {
-        PERMISSION, PENALTY, REPORT;
+        PERMISSION, PENALTY, REPORT, MAIN_ACCOUNT, ALT_ACCOUNT;
 
         String key() {
-            return name().toLowerCase(Locale.ROOT);
+            return name().toLowerCase(Locale.ROOT).replace('_', '-');
         }
     }
 
     enum Situation {
-        THEFT("griefing_and_theft"), FRAUD("material_fraud"), UNCLEAR("CLARIFY_THEFT_OR_TRADE");
+        THEFT("griefing_and_theft"), FRAUD("material_fraud"), UNCLEAR("CLARIFY_THEFT_OR_TRADE"),
+        EVASION("punishment_evasion"), ALTERNATE("account_ownership"), TRANSFER("account_transfer");
 
         private final String id;
 
@@ -140,6 +250,8 @@ final class CaseQuestion {
             return switch (id) {
                 case "griefing_and_theft" -> THEFT;
                 case "material_fraud" -> FRAUD;
+                case "account_ownership" -> ALTERNATE;
+                case "account_transfer" -> TRANSFER;
                 default -> null;
             };
         }

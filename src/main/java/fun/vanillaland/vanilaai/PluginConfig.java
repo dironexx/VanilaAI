@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
@@ -18,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import net.kyori.adventure.text.format.TextColor;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 
@@ -32,42 +34,17 @@ record PluginConfig(
     static final String CONVERSATION_PLACEHOLDER = "{{CONVERSATION_JSON}}";
     static final String CONTEXT_PLACEHOLDER = "{{PLAYER_CONTEXT_JSON}}";
     static final int ANSWER_LIMIT = 240;
-    private static final String LEGACY_PROMPT_SHA256 = "048c019e46c56bff26d1a03d4b2c2433a32c9f551fb956a18dfb1d7149f1a5d6";
-    private static final String PRE_CONTEXT_PROMPT_SHA256 = "1f8e1554920da2423a9f6e8436a6822aa5870c94af9713b1c7828b31aabbdd21";
-    private static final String PRE_CASE_PROMPT_SHA256 = "9fc8634e59166d30214f3ab01d20cb8f8a05eb316cf09f8fbf602235dde60fca";
+    private static final Set<String> OLD_PROMPTS = Set.of(
+        "048c019e46c56bff26d1a03d4b2c2433a32c9f551fb956a18dfb1d7149f1a5d6",
+        "1f8e1554920da2423a9f6e8436a6822aa5870c94af9713b1c7828b31aabbdd21",
+        "9fc8634e59166d30214f3ab01d20cb8f8a05eb316cf09f8fbf602235dde60fca",
+        "b54e7df52772c50332afccde2c093d7b40eb149cf5d8df883979b420698cf071"
+    );
     private static final String FALLBACK_MODELS = "cloudflare.fallback.models";
     private static final List<Map<String, Object>> OLD_DEFAULT_RESERVES = List.of(
         Map.of("id", "@cf/openai/gpt-oss-120b", "reasoning-effort", "low", "max-tokens", 768),
         Map.of("id", "@cf/google/gemma-4-26b-a4b-it", "thinking", false, "max-tokens", 192),
         Map.of("id", "@cf/zai-org/glm-4.7-flash", "thinking", false, "max-tokens", 192)
-    );
-    private static final List<String> SETTINGS_WITH_DEFAULTS = List.of(
-        "chat.accept-without-exclamation", "chat.public-faq.enabled", "chat.public-faq.cooldown-seconds",
-        "history.enabled", "history.max-turns", "history.idle-minutes",
-        "player-context.enabled", "audit.enabled", "audit.max-entries", "cloudflare.thinking",
-        "cloudflare.fallback.enabled", "cloudflare.fallback.primary-timeout-seconds", FALLBACK_MODELS,
-        "cloudflare.limits.requests-per-minute", "cloudflare.limits.max-in-flight",
-        "zai.enabled", "zai.token-env", "zai.api-token", "zai.model", "zai.requests-per-minute", "zai.max-tokens"
-    );
-    private static final List<String> NEW_MESSAGES = List.of(
-        "answers.clarify", "answers.clarify-context", "answers.one-question", "answers.unknown-mod", "answers.no-file-access",
-        "answers.refused", "answers.player-health", "answers.player-position", "answers.player-world", "answers.player-unavailable",
-        "admin.source-context", "admin.source-ready", "admin.source-fallback", "admin.test-details", "admin.test-empty",
-        "admin.test-history-yes", "admin.test-history-no", "admin.test-failure-timeout", "admin.test-failure-quota",
-        "admin.test-failure-id", "admin.test-failure-unavailable", "answers.not-configured", "admin.no-permission",
-        "admin.status-configured", "admin.status-missing", "admin.status-disabled", "admin.status-last-failure",
-        "admin.test-failure-config", "admin.test-failure-auth", "admin.test-failure-network", "admin.test-failure-rate",
-        "answers.cloud-busy", "answers.cloud-quota", "admin.status-limits", "admin.test-failure-local-limit",
-        "help.player-title", "help.player-question", "help.player-chat", "help.player-faq", "help.player-auto", "help.player-admin",
-        "help.faq-title", "help.faq-menu", "help.faq-local", "help.faq-cloud", "help.admin-title", "help.admin-status",
-        "help.admin-check", "help.admin-test", "help.admin-reload", "help.admin-unanswered",
-        "answers.incomplete-question", "help.player-faq-help", "help.admin-attempts", "admin.attempts-title",
-        "admin.attempts-empty", "admin.attempts-disabled", "admin.attempt-info", "admin.attempt-internal",
-        "admin.attempt-files", "admin.attempt-refused", "admin.source-zai", "admin.zai-status-disabled",
-        "admin.zai-status-configured", "admin.zai-status-missing", "admin.zai-status-last-failure", "admin.check-usage",
-        "admin.test-failure-zai-unavailable", "admin.test-failure-zai-timeout", "admin.test-failure-zai-auth",
-        "admin.test-failure-zai-network", "admin.test-failure-zai-rate",
-        "answers.clarify-theft-or-trade", "admin.test-candidates"
     );
     private static final Map<String, String> OLD_MESSAGE_DEFAULTS = Map.ofEntries(
         Map.entry("answers.unavailable", "Помощник временно недоступен. Готовые ответы есть в /faq."),
@@ -89,22 +66,53 @@ record PluginConfig(
         Map.entry("help.admin-unanswered", "/vanilaai admin unanswered — игровые вопросы без ответа."),
         Map.entry("admin.unanswered-info", "Повторов: {count} · мир: {world} · последний: {time}")
     );
-    private static final String REQUIRED_MESSAGES = """
-        answers.internal answers.off-topic answers.about-bot answers.no-info answers.invalid-response
-        answers.unavailable answers.reloaded-during-request
-        chat.help chat.no-permission chat.question-too-long chat.busy chat.cooldown
-        menu.sections menu.open-faq-hover menu.open-section-hover menu.show-answer-hover menu.open-link-hover
-        menu.back menu.previous menu.next menu.page menu.empty menu.not-found
-        admin.reload-ok admin.reload-failed admin.test-usage admin.test-title admin.test-result
-        admin.api-yes admin.api-no admin.source-exact admin.source-typo admin.source-cache admin.source-model
-        admin.source-unavailable admin.source-invalid admin.source-limited admin.source-reloaded
-        admin.unanswered-title admin.unanswered-empty admin.unanswered-info admin.global-world
-        """;
-
     static PluginConfig load(Path directory) throws IOException {
-        YamlConfiguration settings = readYaml(directory.resolve("config.yml"));
-        var defaults = bundledYaml("config.yml");
-        SETTINGS_WITH_DEFAULTS.forEach(key -> settings.addDefault(key, defaults.get(key)));
+        var settingsFile = Resource.read(directory.resolve("config.yml"));
+        var settings = readYaml(settingsFile.text(), "config.yml");
+        var defaults = readYaml(settingsFile.bundled(), "config.yml");
+        boolean settingsChanged = addMissingDefaults(settings, defaults);
+        settingsChanged |= updateOldSettings(settings, defaults);
+
+        var messagesFile = Resource.read(directory.resolve("messages.yml"));
+        var messagesYaml = readYaml(messagesFile.text(), "messages.yml");
+        var messageDefaults = readYaml(messagesFile.bundled(), "messages.yml");
+        boolean messagesChanged = addMissingDefaults(messagesYaml, messageDefaults);
+        for (var entry : OLD_MESSAGE_DEFAULTS.entrySet()) {
+            if (entry.getValue().equals(messagesYaml.get(entry.getKey()))) {
+                messagesYaml.set(entry.getKey(), messageDefaults.get(entry.getKey()));
+                messagesChanged = true;
+            }
+        }
+
+        var faqFile = Resource.read(directory.resolve("faq.yml"));
+        var promptFile = Resource.read(directory.resolve("system-prompt.txt"));
+        Path defaultsFile = directory.resolve(".defaults.yml");
+        String previous = readOptional(defaultsFile);
+        var previousDefaults = previous == null ? null : readYaml(previous, ".defaults.yml");
+        var faq = Faq.load(faqFile.text(), faqFile.bundled(), previousDefaults);
+        String promptChecksum = fingerprint(promptFile.text());
+        boolean stockPrompt = OLD_PROMPTS.contains(promptChecksum)
+            || previousDefaults != null && promptChecksum.equals(previousDefaults.getString("system-prompt-sha256"));
+        String promptText = stockPrompt ? promptFile.bundled() : promptFile.text();
+        PluginConfig config = readConfig(settings, readMessages(messagesYaml, messageDefaults), faq.faq(),
+            loadPrompt(promptText, promptFile.bundled()));
+
+        // Сперва проверяем все файлы, чтобы не переписать настройки при неудачной загрузке.
+        Files.createDirectories(directory);
+        settingsFile.save(settingsChanged ? settings.saveToString() : settingsFile.text());
+        messagesFile.save(messagesChanged ? messagesYaml.saveToString() : messagesFile.text());
+        faqFile.save(faq.text());
+        promptFile.save(promptText);
+        // Снимок поставки помогает отличить новые карточки от удалённых администратором.
+        String currentDefaults = faqFile.bundled().stripTrailing() + "\n\nfaq-sha256: " + fingerprint(faqFile.bundled())
+            + "\nsystem-prompt-sha256: " + fingerprint(promptFile.bundled()) + "\n";
+        if (!currentDefaults.equals(previous)) {
+            writeText(defaultsFile, currentDefaults);
+        }
+        return config;
+    }
+
+    private static PluginConfig readConfig(YamlConfiguration settings, Messages messages, Faq faq, String prompt) {
         List<?> triggers = settings.getList("chat.triggers");
         if (triggers == null || triggers.isEmpty()) {
             throw new IllegalArgumentException("chat.triggers должен содержать хотя бы одно обращение");
@@ -132,18 +140,6 @@ record PluginConfig(
                 throw new IllegalArgumentException(path + " должен быть разделом настроек");
             }
         }
-        if (OLD_DEFAULT_RESERVES.equals(settings.getList(FALLBACK_MODELS))) {
-            settings.set(FALLBACK_MODELS, defaults.getList(FALLBACK_MODELS));
-        }
-        if ("VanillaLand · Помощник".equals(settings.getString("style.title"))) {
-            settings.set("style.title", defaults.get("style.title"));
-        }
-        if ("#D28C57".equalsIgnoreCase(settings.getString("style.gradient-start"))
-            && "#E7B783".equalsIgnoreCase(settings.getString("style.gradient-end"))) {
-            settings.set("style.gradient-start", defaults.get("style.gradient-start"));
-            settings.set("style.gradient-end", defaults.get("style.gradient-end"));
-        }
-
         return new PluginConfig(
             Set.copyOf(normalizedTriggers), firstTrigger,
             integer(settings, "chat.question-max-length", 20, 512),
@@ -157,26 +153,58 @@ record PluginConfig(
             cloudflare(settings), zai(settings), new ChatStyle(
                 line(settings.get("style.title"), "style.title", 60),
                 color(settings, "style.gradient-start"), color(settings, "style.gradient-end")
-            ), readMessages(directory.resolve("messages.yml")), Faq.load(directory.resolve("faq.yml")),
-            loadPrompt(directory.resolve("system-prompt.txt"))
+            ), messages, faq, prompt
         );
     }
 
-    private static String loadPrompt(Path file) throws IOException {
-        String prompt = Files.readString(file).replace("\r\n", "\n").strip();
+    private static boolean addMissingDefaults(ConfigurationSection yaml, ConfigurationSection defaults) {
+        boolean changed = false;
+        for (String key : defaults.getKeys(false)) {
+            Object value = defaults.get(key);
+            if (!yaml.contains(key)) {
+                if (value instanceof ConfigurationSection section) {
+                    addMissingDefaults(yaml.createSection(key), section);
+                } else {
+                    yaml.set(key, value);
+                }
+                yaml.setComments(key, defaults.getComments(key));
+                yaml.setInlineComments(key, defaults.getInlineComments(key));
+                changed = true;
+            } else if (value instanceof ConfigurationSection section && yaml.isConfigurationSection(key)) {
+                changed |= addMissingDefaults(yaml.getConfigurationSection(key), section);
+            }
+        }
+        return changed;
+    }
+
+    private static boolean updateOldSettings(YamlConfiguration settings, YamlConfiguration defaults) {
+        boolean changed = false;
+        if (OLD_DEFAULT_RESERVES.equals(settings.getList(FALLBACK_MODELS))) {
+            settings.set(FALLBACK_MODELS, defaults.getList(FALLBACK_MODELS));
+            changed = true;
+        }
+        if ("VanillaLand · Помощник".equals(settings.getString("style.title"))) {
+            settings.set("style.title", defaults.get("style.title"));
+            changed = true;
+        }
+        if ("#D28C57".equalsIgnoreCase(settings.getString("style.gradient-start"))
+            && "#E7B783".equalsIgnoreCase(settings.getString("style.gradient-end"))) {
+            settings.set("style.gradient-start", defaults.get("style.gradient-start"));
+            settings.set("style.gradient-end", defaults.get("style.gradient-end"));
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static String loadPrompt(String content, String bundled) {
+        String prompt = content.replace("\r\n", "\n").strip();
         requireOnce(prompt, FAQ_PLACEHOLDER);
         if (prompt.contains(CONVERSATION_PLACEHOLDER)) {
             requireOnce(prompt, CONVERSATION_PLACEHOLDER);
         }
         if (prompt.contains(CONTEXT_PLACEHOLDER)) {
             requireOnce(prompt, CONTEXT_PLACEHOLDER);
-            return fingerprint(prompt).equals(PRE_CASE_PROMPT_SHA256) ? bundledText("system-prompt.txt").strip() : prompt;
-        }
-
-        // Старый штатный шаблон обновляется при загрузке без перезаписи файла.
-        String updated = bundledText("system-prompt.txt").strip();
-        if (Set.of(LEGACY_PROMPT_SHA256, PRE_CONTEXT_PROMPT_SHA256).contains(fingerprint(prompt))) {
-            return updated;
+            return prompt;
         }
         if (prompt.contains(CONVERSATION_PLACEHOLDER)) {
             return prompt + "\n\nДопустимый код REFUSED: просьба написать код, выполнить команду или обойти правила."
@@ -184,7 +212,7 @@ record PluginConfig(
                 + "\nСостояние игрока для выбора карточки (JSON):\n" + CONTEXT_PLACEHOLDER
                 + "\nНе угадывай координаты или здоровье по пустым полям и не делай выводов о правах на участок.";
         }
-        return updated + "\n\nДополнительные указания сервера действуют только там, где согласуются с правилами выше:\n"
+        return bundled.strip() + "\n\nДополнительные указания сервера действуют только там, где согласуются с правилами выше:\n"
             + prompt.replace(FAQ_PLACEHOLDER, "Каталог карточек уже передан выше.");
     }
 
@@ -315,21 +343,17 @@ record PluginConfig(
         return effort;
     }
 
-    private static Messages readMessages(Path file) throws IOException {
-        YamlConfiguration yaml = readYaml(file);
-        var defaults = bundledYaml("messages.yml");
+    private static Messages readMessages(YamlConfiguration yaml, YamlConfiguration defaults) {
         Map<String, String> messages = new HashMap<>();
-        for (String key : REQUIRED_MESSAGES.strip().split("\\s+")) {
-            messages.put(key, messageLine(yaml.get(key), defaults.get(key), key));
-        }
-        for (String key : NEW_MESSAGES) {
-            Object standard = defaults.get(key);
-            messages.put(key, messageLine(yaml.get(key, standard), standard, key));
+        for (String key : defaults.getKeys(true)) {
+            if (defaults.isString(key)) {
+                messages.put(key, line(yaml.get(key), "messages.yml: " + key, key.startsWith("answers.") ? ANSWER_LIMIT : 300));
+            }
         }
         Map<QuestionText.SmallTalk, List<String>> smallTalk = new EnumMap<>(QuestionText.SmallTalk.class);
         for (var kind : QuestionText.SmallTalk.values()) {
             String key = "small-talk." + kind.key();
-            Object value = yaml.get(key, defaults.get(key));
+            Object value = yaml.get(key);
             if (!(value instanceof List<?> replies) || replies.isEmpty()) {
                 throw new IllegalArgumentException("messages.yml: " + key + " должен содержать список ответов");
             }
@@ -338,21 +362,18 @@ record PluginConfig(
         return new Messages(Map.copyOf(messages), Map.copyOf(smallTalk));
     }
 
-    private static String messageLine(Object value, Object standard, String key) {
-        if (value != null && value.equals(OLD_MESSAGE_DEFAULTS.get(key))) {
-            value = standard;
-        }
-        return line(value, "messages.yml: " + key, key.startsWith("answers.") ? ANSWER_LIMIT : 300);
-    }
-
     static YamlConfiguration readYaml(Path file) throws IOException {
         return readYaml(Files.readString(file), file.getFileName().toString());
     }
 
     static void writeYaml(Path file, YamlConfiguration yaml) throws IOException {
+        writeText(file, yaml.saveToString());
+    }
+
+    private static void writeText(Path file, String text) throws IOException {
         Path temporary = Files.createTempFile(file.getParent(), file.getFileName() + "-", ".tmp");
         try {
-            Files.writeString(temporary, yaml.saveToString());
+            Files.writeString(temporary, text);
             try {
                 Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException exception) {
@@ -363,8 +384,12 @@ record PluginConfig(
         }
     }
 
-    static YamlConfiguration bundledYaml(String file) throws IOException {
-        return readYaml(bundledText(file), file);
+    private static String readOptional(Path file) throws IOException {
+        try {
+            return Files.readString(file);
+        } catch (NoSuchFileException exception) {
+            return null;
+        }
     }
 
     private static String bundledText(String file) throws IOException {
@@ -373,6 +398,22 @@ record PluginConfig(
                 throw new IOException("В плагине отсутствует " + file);
             }
             return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private record Resource(Path file, String existing, String bundled) {
+        static Resource read(Path file) throws IOException {
+            return new Resource(file, readOptional(file), bundledText(file.getFileName().toString()));
+        }
+
+        String text() {
+            return existing == null ? bundled : existing;
+        }
+
+        void save(String text) throws IOException {
+            if (!text.equals(existing)) {
+                writeText(file, text);
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 name: VanilaAI
-version: '1.4.1'
+version: '1.4.2'
 main: fun.vanillaland.vanilaai.VanilaAiPlugin
 description: Игровой справочник VanillaLand с подбором готовых ответов
 api-version: '26.3'
