@@ -43,8 +43,8 @@ record ChatStyle(String title, TextColor start, TextColor end) {
         return gradient(line.substring(0, separator)).append(text("  ·  " + line.substring(separator + 3)));
     }
 
-    Component reply(String message, String linkHover) {
-        return gradient(title + ": ").append(answer(message, linkHover));
+    Component reply(String message, String linkHover, String label) {
+        return gradient(title + ": ").append(text(label)).append(answer(message, linkHover));
     }
 
     Component link(String label, ClickEvent click, String hover) {

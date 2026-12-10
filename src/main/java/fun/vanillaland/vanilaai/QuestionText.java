@@ -1,9 +1,12 @@
 package fun.vanillaland.vanilaai;
 
 import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -21,12 +24,26 @@ final class QuestionText {
     private static final Pattern PUBLIC_QUESTION = Pattern.compile(
         "(?:а )?(?:можно|разрешен(?:о|а|ы)?|запрещен(?:о|а|ы)?|как|где|куда|когда|сколько|кто|что|какие|зачем|почему) .+"
     );
+    private static final Pattern INTRO = Pattern.compile("(?:пожалуйста )?(?:подскажи(?:те)?|скажи(?:те)?(?: ка)?|хочу узнать"
+        + "|можешь (?:сказать|подсказать))(?: пожалуйста)? ");
+    private static final Pattern PART_BOUNDARY = Pattern.compile("(?iu)[?!;]+\\s*|\\R+|\\.\\s+|,\\s*(?:(?:и|а)\\s+(?:(?:ещ[её]|также)\\s+)?)?"
+        + "|\\s+и\\s+(?:(?:ещ[её]|также)\\s+)?|\\s+а\\s+ещ[её]\\s+");
+    private static final Pattern QUESTION_START = Pattern.compile("(?:а )?(?:как|где|куда|когда|сколько|кто|что|чем|зачем|почему"
+        + "|како[йея]|какие|какова?|в каком|можно|может ли|могу ли|нужно ли|разрешен[оаы]?|запрещен[оаы]?"
+        + "|открой|прочитай|покажи|скинь|дай|расскажи|объясни|напиши|выполни) ");
+    private static final Pattern SHARED_QUESTION = Pattern.compile("где |кто |что такое |что значит "
+        + "|можно(?: ли)? (?:использовать|установить|поставить|включить) (?:(?:мод|модификацию|ресурспак|текстурпак) )?");
+    private static final Pattern LINKED_CLAUSE = Pattern.compile("(?:а )?(?:(?:чем|как|когда|где|куда|что)"
+        + " (?:его|ее|их|этим|там|тогда)(?: |$)|что будет$)");
+    private static final Pattern PROJECT_OWNER = Pattern.compile("(?:а )?(?:кто (?:владелец|создатель|основатель|основал|создал)"
+        + "|как зовут (?:владельца|создателя|основателя))(?: (?:этого )?(?:проекта|сервера|vanillaland|ваниллаленд))?(?: vanillaland)?");
     private static final Pattern UNSPECIFIED_BUILDING = Pattern.compile(
         "(?:а )?(?:(?:тут|здесь) )?(?:можно|разрешено)(?: ли)? (?:(?:тут|здесь) )?строить(?: (?:тут|здесь))?"
     );
     private static final Pattern FRAGMENT = Pattern.compile(
         "(?:а |и )?(?:сколько(?: времени)?(?: там| тут| здесь| тогда)?(?: нужно| надо)? ждать"
-            + "|какое(?: там)? наказание|что дальше|что (?:там|тут|тогда|с этим) делать|что (?:там|тогда) будет"
+            + "|какое(?: там)? наказание|(?:какой|на какой) срок(?: за (?:это|него|нее))?|что дальше"
+            + "|что (?:там|тут|тогда|с этим) делать|что (?:там|тогда) будет"
             + "|сколько банят|как часто|какой интервал|(?:если|после|через) [0-9]+ (?:дней|дня|часов|часа|минут|минуты)"
             + "|если (?:нет|да)|(?:там|тут|здесь) можно|это разрешено|(?:у|на|около) (?:спавне|спавна|хабе|хаба)"
             + "|в хабе|(?:рядом с )?чужим участком|(?:возле|рядом с) чужой базой|сколько от соседа)"
@@ -115,6 +132,52 @@ final class QuestionText {
     static String withoutGreeting(String normalized) {
         var greeting = GREETING_PREFIX.matcher(normalized);
         return greeting.lookingAt() ? normalized.substring(greeting.end()) : normalized;
+    }
+
+    static String withoutIntro(String normalized) {
+        String question = withoutGreeting(normalized);
+        var intro = INTRO.matcher(question);
+        return intro.lookingAt() ? question.substring(intro.end()) : question;
+    }
+
+    static List<String> parts(String text, Predicate<String> known) {
+        List<String> parts = new ArrayList<>();
+        var boundaries = PART_BOUNDARY.matcher(text);
+        int start = 0;
+        String prefix = "";
+        while (boundaries.find()) {
+            String left = prefix + text.substring(start, boundaries.start()).strip();
+            String first = withoutIntro(normalize(left));
+            String remaining = text.substring(boundaries.end()).strip();
+            String next = withoutIntro(normalize(remaining));
+            if (incomplete(first) || next.isEmpty() || smallTalk(first) == SmallTalk.GREETING) {
+                continue;
+            }
+            String separator = boundaries.group();
+            boolean firstIsQuestion = QUESTION_START.matcher(first).lookingAt() || known.test(first);
+            boolean nextIsQuestion = QUESTION_START.matcher(next).lookingAt() || known.test(next);
+            boolean newQuestion = separator.startsWith("?") && (nextIsQuestion || remaining.endsWith("?"));
+            String inherited = "";
+            if (!newQuestion && firstIsQuestion && !nextIsQuestion && normalize(separator).startsWith("и")) {
+                var shared = SHARED_QUESTION.matcher(first);
+                var later = PART_BOUNDARY.matcher(remaining);
+                String subject = normalize(later.find() ? remaining.substring(0, later.start()) : remaining);
+                if (shared.lookingAt() && known.test(first) && !subject.isEmpty() && known.test(shared.group() + subject)) {
+                    inherited = shared.group();
+                }
+            }
+            if (newQuestion || firstIsQuestion && (nextIsQuestion && !LINKED_CLAUSE.matcher(next).lookingAt() || !inherited.isEmpty())) {
+                parts.add(left);
+                start = boundaries.end();
+                prefix = inherited;
+            }
+        }
+        parts.add(prefix + text.substring(start).strip());
+        return parts;
+    }
+
+    static boolean projectOwner(String normalized) {
+        return PROJECT_OWNER.matcher(normalized).matches();
     }
 
     static boolean publicQuestion(String normalized) {

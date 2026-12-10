@@ -22,7 +22,8 @@ final class CaseQuestion {
     private static final Pattern PERMISSION = words("можно|нельзя|разрешен[оаы]?|запрещен[оаы]?");
     private static final Pattern AMOUNT = words("(?:[0-9]+|один|одна|два|две|двух|три|четыре|пять|шесть|семь|восемь|девять|десять) "
         + "(?:стак\\p{L}*|алмаз\\p{L}*|изумруд\\p{L}*|золот\\p{L}*|предмет\\p{L}*|блок\\p{L}*|штук\\p{L}*)");
-    private static final Pattern FOLLOW_UP = Pattern.compile("(?:а |и )?(?:какой срок|на какой срок|какое наказание|сколько банят|что делать"
+    private static final Pattern FOLLOW_UP = Pattern.compile("(?:а |и )?(?:(?:какой|на какой) срок(?: за (?:это|него|нее))?"
+        + "|какое наказание|сколько банят|что делать"
         + "|куда писать|куда обратиться|как пожаловаться|что приложить к тикету)");
 
     private static final String ACCOUNT = "(?:аккаунт\\p{L}*|акк(?:а|е|ом|и|ов|ах)?)";

@@ -24,7 +24,8 @@ final class Faq {
         "cb78e950c0a35f539db71200721ab322262a05bd6cf1798704ef71ffb619c71e",
         "b187b0af018c9633e61d18f5a32d8ffff75b812e8f02f7716a1f7e0ab03940ec",
         "1ce98a64d0fd5042e16785482ebd30507ce9d0870172cd9efc05b13084502049",
-        "70ae18bd9ca26fed759ac3be1bfc73a51be43cbe6c9dfc34811d6281462b944e"
+        "70ae18bd9ca26fed759ac3be1bfc73a51be43cbe6c9dfc34811d6281462b944e",
+        "abdf36ff9c8269078abf63f525fa5185bdd86cae585d776a670b9d7ca01e4058"
     );
     // Эти значения нужны для обновления изменённых FAQ, созданных до появления снимка поставки.
     private static final Map<String, Map<?, ?>> PREVIOUS_ACCOUNT_CARDS = Map.of(
@@ -83,7 +84,7 @@ final class Faq {
         }
         for (var entry : latest.entrySet()) {
             String id = entry.getKey();
-            boolean newCard = previousDefaults == null ? id.equals("account_transfer") : !previous.containsKey(id);
+            boolean newCard = previousDefaults == null ? id.equals("account_transfer") || id.equals("project_history") : !previous.containsKey(id);
             if (newCard && !existing.byId.containsKey(id)) {
                 Map<?, ?> row = entry.getValue();
                 var card = readEntry(row, updated.size() + 1);

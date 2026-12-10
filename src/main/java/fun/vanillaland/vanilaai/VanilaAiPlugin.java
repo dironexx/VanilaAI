@@ -33,6 +33,7 @@ import org.bukkit.scheduler.BukkitTask;
 public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     static final String USE_PERMISSION = "vanilaai.use";
     static final String ADMIN_PERMISSION = "vanilaai.admin";
+    private static final int MAX_PARTS = 4;
 
     private final Map<String, RequestSlot> requests = new HashMap<>();
     private final Map<UUID, Long> publicFaqReplies = new HashMap<>();
@@ -194,7 +195,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var previous = history.current(id, world, time, current);
         // В историю попадает формулировка из FAQ, а не текст сообщения из общего чата.
         var question = new Question(entry.question(), new CacheKey(world, normalized), id, previous, false, now);
-        selected(player, current, question, Reply.local(entry.answerFor(normalized), entry.id(), source, false), time);
+        var reply = Reply.local(entry.answerFor(normalized), entry.id(), source, false);
+        deliver(player, current, question, List.of(Part.ready(question, reply)), false, time);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -228,11 +230,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
 
         QuestionText.SmallTalk smallTalk = QuestionText.smallTalk(normalized);
-        if (smallTalk == null) {
-            normalized = QuestionText.withoutGreeting(normalized);
-        }
         String world = world(sender);
         Instant time = Instant.now();
+        if (smallTalk == null) {
+            normalized = lookupText(current, normalized, world, time);
+        }
         Player inGame = sender instanceof Player player ? player : null;
         UUID player = inGame == null ? null : inGame.getUniqueId();
         var previous = history.current(player, world, time, current);
@@ -242,126 +244,152 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             List<String> replies = current.smallTalk(smallTalk);
             int index = smallTalkPosition.getOrDefault(smallTalk, 0) % replies.size();
             smallTalkPosition.put(smallTalk, (index + 1) % replies.size());
-            result(sender, current, request, Reply.local(replies.get(index), smallTalk.name(), ResolutionSource.READY, false));
+            result(sender, current, request, Reply.local(replies.get(index), smallTalk.name(), ResolutionSource.READY, false), 0, 1);
             return;
         }
 
+        List<String> questions = current.faq().exact(normalized, world, time) != null ? List.of(question)
+            : QuestionText.parts(question, phrase -> current.faq().exact(phrase, world, time) != null
+                || PlayerState.requested(phrase) != null || QuestionText.namedModQuestion(phrase) != null);
+        boolean multiple = questions.size() > 1;
+        boolean moreParts = questions.size() > MAX_PARTS;
+        List<Part> parts = new ArrayList<>();
+        var context = previous;
+        for (String text : questions.subList(0, Math.min(MAX_PARTS, questions.size()))) {
+            Question partQuestion = multiple ? new Question(text, new CacheKey(world, lookupText(current, QuestionText.normalize(text), world, time)),
+                player, context, test, started) : request;
+            Part part = preparePart(current, partQuestion, inGame, time, multiple);
+            parts.add(part);
+            if (multiple) {
+                context = part.reply() == null ? null : nextContext(current, part, context, time, true);
+            }
+        }
+        if (parts.stream().noneMatch(part -> part.query() != null)) {
+            deliver(sender, current, request, parts, moreParts, time);
+        } else {
+            askModel(sender, current, request, List.copyOf(parts), moreParts, ModelRoute.AUTO);
+        }
+    }
+
+    private static String lookupText(PluginConfig config, String normalized, String world, Instant time) {
+        String question = QuestionText.withoutGreeting(normalized);
+        return config.faq().exact(question, world, time) == null ? QuestionText.withoutIntro(normalized) : question;
+    }
+
+    private Reply localReply(PluginConfig current, Question question, Player player, Instant time) {
+        String normalized = question.key().question();
+        String world = question.key().world();
         String shortcut = QuestionText.readyReply(normalized);
         if (shortcut != null) {
-            selected(sender, current, request, Reply.local(readyReply(current, shortcut, world, time, normalized), shortcut,
-                ResolutionSource.READY, false), time);
-            return;
+            return Reply.local(readyReply(current, shortcut, world, time, normalized), shortcut, ResolutionSource.READY, false);
         }
-        PlayerState.Detail detail = PlayerState.requested(normalized);
+        String directQuestion = normalized.startsWith("а ") ? normalized.substring(2) : normalized;
+        PlayerState.Detail detail = PlayerState.requested(directQuestion);
         if (detail != null) {
-            String text = PlayerState.answer(current, inGame, detail);
+            String text = PlayerState.answer(current, player, detail);
             if (QuestionText.length(text) > PluginConfig.ANSWER_LIMIT) {
-                result(sender, current, request, new Reply(current.message("answers.invalid-response"), null,
-                    ResolutionSource.INVALID, false, false, CloudflareClient.Failure.INVALID_REPLY));
-            } else {
-                selected(sender, current, request, Reply.local(text, "PLAYER_" + detail.name(), ResolutionSource.READY, false), time);
+                return new Reply(current.message("answers.invalid-response"), null, ResolutionSource.INVALID, false,
+                    false, CloudflareClient.Failure.INVALID_REPLY);
             }
-            return;
+            return Reply.local(text, "PLAYER_" + detail.name(), ResolutionSource.READY, false);
         }
         Faq.Entry exact = current.faq().exact(normalized, world, time);
+        if (exact == null && !directQuestion.equals(normalized)) {
+            exact = current.faq().exact(directQuestion, world, time);
+        }
         if (exact != null) {
-            selected(sender, current, request, Reply.local(exact.answerFor(normalized), exact.id(), ResolutionSource.EXACT, false), time);
-            return;
+            return Reply.local(exact.answerFor(normalized), exact.id(), ResolutionSource.EXACT, false);
         }
         String modName = QuestionText.namedModQuestion(normalized);
         if (modName != null) {
             Faq.Entry mod = current.faq().exact(modName, world, time);
-            if (mod != null && mod.isModRule()) {
-                selected(sender, current, request, Reply.local(mod.answer(), mod.id(), ResolutionSource.EXACT, false), time);
-            } else {
-                selected(sender, current, request, Reply.local(current.message("answers.unknown-mod"), "UNKNOWN_MOD",
-                    ResolutionSource.READY, false), time);
-            }
-            return;
+            return mod != null && mod.isModRule() ? Reply.local(mod.answer(), mod.id(), ResolutionSource.EXACT, false)
+                : Reply.local(current.message("answers.unknown-mod"), "UNKNOWN_MOD", ResolutionSource.READY, false);
         }
-        if (answerCaseQuestion(sender, current, request, time)) {
-            return;
+        Reply caseAnswer = caseReply(current, question, time);
+        if (caseAnswer != null) {
+            return caseAnswer;
         }
+        var previous = question.previous();
         Faq.Entry followUp = previous == null ? null : current.faq().followUp(normalized, world, time, previous);
         if (followUp != null) {
-            selected(sender, current, request, Reply.local(followUp.answerFor(normalized), followUp.id(), ResolutionSource.CONTEXT, true), time);
-            return;
+            return Reply.local(followUp.answerFor(normalized), followUp.id(), ResolutionSource.CONTEXT, true);
         }
         if (QuestionText.incomplete(normalized)) {
-            result(sender, current, request, Reply.local(current.message("answers.incomplete-question"), "CLARIFY_CONTEXT",
-                ResolutionSource.READY, false));
-            return;
+            return Reply.local(current.message("answers.incomplete-question"), "CLARIFY_CONTEXT", ResolutionSource.READY, false);
         }
         boolean fragment = QuestionText.fragment(normalized);
         boolean unspecifiedBuilding = QuestionText.unspecifiedBuilding(normalized);
         if (unspecifiedBuilding || fragment && previous == null) {
             String clarification = unspecifiedBuilding ? "CLARIFY" : "CLARIFY_CONTEXT";
-            selected(sender, current, request, Reply.local(readyReply(current, clarification, world, time, normalized), clarification,
-                ResolutionSource.READY, false), time);
-            return;
+            return Reply.local(readyReply(current, clarification, world, time, normalized), clarification, ResolutionSource.READY, false);
         }
         Faq.Entry typo = current.fuzzyMatching() && !fragment ? current.faq().typo(normalized, world, time) : null;
         if (typo != null) {
-            selected(sender, current, request, Reply.local(typo.answerFor(normalized), typo.id(), ResolutionSource.TYPO, false), time);
-            return;
+            return Reply.local(typo.answerFor(normalized), typo.id(), ResolutionSource.TYPO, false);
         }
+        return QuestionText.projectOwner(normalized)
+            ? Reply.local(current.message("answers.project-owner-unknown"), "NO_INFO", ResolutionSource.READY, false) : null;
+    }
 
+    private Part preparePart(PluginConfig current, Question question, Player player, Instant time, boolean multiple) {
+        Reply local = localReply(current, question, player, time);
+        if (local != null) {
+            return Part.ready(question, local);
+        }
+        String normalized = question.key().question();
+        String world = question.key().world();
+        var previous = question.previous();
         int limit = current.cloudflare().candidates();
         var candidates = current.faq().candidates(normalized, world, time, limit);
         var dialogue = previous != null && previous.matches(normalized, candidates) ? previous : null;
-        JsonObject playerContext = current.playerContextEnabled() && current.modelAvailable() && inGame != null
-            ? PlayerState.context(inGame, normalized) : new JsonObject();
+        JsonObject playerContext = current.playerContextEnabled() && current.modelAvailable() && player != null
+            ? PlayerState.context(player, normalized) : new JsonObject();
         boolean cacheable = dialogue == null && !playerContext.has("position") && !playerContext.has("health");
-        CachedId cached = cacheable ? cache.get(request.key()) : null;
+        CachedId cached = cacheable ? cache.get(question.key()) : null;
         if (cached != null) {
             String answer = time.isBefore(cached.until()) ? readyReply(current, cached.id(), world, time, normalized) : null;
             if (answer != null) {
-                selected(sender, current, request, Reply.local(answer, cached.id(), ResolutionSource.CACHE, false), time);
-                return;
+                return Part.ready(question, Reply.local(answer, cached.id(), ResolutionSource.CACHE, false));
             }
-            cache.remove(request.key());
+            cache.remove(question.key());
         }
         if (dialogue != null) {
             candidates = current.faq().candidates(normalized, world, time, limit, dialogue);
         }
         if (!current.modelAvailable()) {
-            if (fragment) {
-                selected(sender, current, request, Reply.local(current.message("answers.clarify-context"), "CLARIFY_CONTEXT",
-                    ResolutionSource.READY, dialogue != null), time);
-            } else {
-                boolean missing = current.cloudflare().enabled();
-                String text = current.message(missing ? "answers.not-configured" : "answers.unavailable");
-                result(sender, current, request, new Reply(text, null, ResolutionSource.UNAVAILABLE, false, false,
-                    missing ? CloudflareClient.Failure.NOT_CONFIGURED : null, diagnosticCandidates(request, candidates)));
+            if (QuestionText.fragment(normalized)) {
+                return Part.ready(question, Reply.local(current.message("answers.clarify-context"), "CLARIFY_CONTEXT",
+                    ResolutionSource.READY, dialogue != null));
             }
-            return;
+            boolean missing = current.cloudflare().enabled();
+            String key = multiple ? "answers.part-unavailable" : missing ? "answers.not-configured" : "answers.unavailable";
+            return Part.ready(question, new Reply(current.message(key), null, ResolutionSource.UNAVAILABLE, false, false,
+                missing ? CloudflareClient.Failure.NOT_CONFIGURED : null, diagnosticCandidates(question, candidates)));
         }
-        askModel(sender, current, request, candidates, dialogue, playerContext, cacheable, ModelRoute.AUTO);
+        return new Part(question, null, new CloudflareClient.Query(question.text(), candidates, dialogue, playerContext), cacheable);
     }
 
-    private boolean answerCaseQuestion(CommandSender sender, PluginConfig current, Question question, Instant time) {
+    private Reply caseReply(PluginConfig current, Question question, Instant time) {
         CaseQuestion.Match match = CaseQuestion.match(question.key().question(), question.previous());
         if (match == null) {
-            return false;
+            return null;
         }
         String world = question.key().world();
         if (match.situation() == CaseQuestion.Situation.UNCLEAR) {
             List<String> alternatives = List.of(CaseQuestion.Situation.THEFT.id(), CaseQuestion.Situation.FRAUD.id());
             if (alternatives.stream().anyMatch(id -> current.faq().find(id, world, time) == null)) {
-                return false;
+                return null;
             }
-            selected(sender, current, question, new Reply(current.message("answers.clarify-theft-or-trade"), match.situation().id(),
-                ResolutionSource.READY, false, false, null, alternatives), time);
-            return true;
+            return new Reply(current.message("answers.clarify-theft-or-trade"), match.situation().id(),
+                ResolutionSource.READY, false, false, null, alternatives);
         }
         Faq.Entry entry = current.faq().find(match.situation().id(), world, time);
         if (entry == null) {
-            return false;
+            return null;
         }
         ResolutionSource source = match.continued() ? ResolutionSource.CONTEXT : ResolutionSource.READY;
-        selected(sender, current, question, Reply.local(entry.answerFor(match.intent(), match.amount()), entry.id(),
-            source, match.continued()), time);
-        return true;
+        return Reply.local(entry.answerFor(match.intent(), match.amount()), entry.id(), source, match.continued());
     }
 
     void apiStatus(CommandSender sender) {
@@ -438,11 +466,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var request = new Question(text, new CacheKey(world, normalized), player, null, true, System.nanoTime());
         var rules = current.faq().find("official_rules", world, Instant.now());
         List<Faq.Entry> candidates = rules == null ? List.of() : List.of(rules);
-        askModel(sender, current, request, candidates, null, new JsonObject(), false, route);
+        var query = new CloudflareClient.Query(text, candidates, null, new JsonObject());
+        askModel(sender, current, request, List.of(new Part(request, null, query, false)), false, route);
     }
 
-    private void askModel(CommandSender sender, PluginConfig current, Question question, List<Faq.Entry> candidates,
-                          ConversationHistory.Dialogue dialogue, JsonObject playerContext, boolean cacheable, ModelRoute route) {
+    private void askModel(CommandSender sender, PluginConfig current, Question question, List<Part> parts, boolean moreParts, ModelRoute route) {
         String requester = question.player() == null ? "console:" + sender.getName() : question.player().toString();
         long now = System.nanoTime();
         long cooldown = TimeUnit.SECONDS.toNanos(current.cloudflare().cooldownSeconds());
@@ -451,49 +479,50 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         if (previous != null) {
             String message = previous.waiting ? current.message("chat.busy") : current.message("chat.cooldown",
                 "seconds", Long.toString(1 + TimeUnit.NANOSECONDS.toSeconds(cooldown - (now - previous.started) - 1)));
-            if (question.test()) {
-                result(sender, current, question, Reply.local(message, null, ResolutionSource.LIMITED, false));
-            } else {
+            if (!question.test() && parts.size() == 1) {
                 sender.sendMessage(current.style().notice(message));
+            } else {
+                String text = question.test() ? message : current.message("answers.part-unavailable");
+                var replies = parts.stream().map(part -> part.reply() != null ? part
+                    : Part.ready(part.question(), Reply.local(text, null, ResolutionSource.LIMITED, false))).toList();
+                deliver(sender, current, question, replies, moreParts, Instant.now());
             }
             return;
         }
 
         var slot = new RequestSlot(now, question.test());
-        var pending = new Pending(sender, current, requester, slot, question, dialogue, cacheable, route,
-            diagnosticCandidates(question, candidates));
+        var pending = new Pending(sender, current, requester, slot, question, parts, moreParts, route);
         requests.put(requester, slot);
         try {
-            chooseModel(current, question.text(), candidates, dialogue, playerContext, route,
-                    () -> !slot.superseded && isEnabled() && config == current)
+            var queries = parts.stream().filter(part -> part.query() != null).map(Part::query).toList();
+            var modelRequest = CloudflareClient.prepare(current.prompt(), queries);
+            chooseModel(current, modelRequest, route, () -> !slot.superseded && isEnabled() && config == current)
                 .whenComplete((selection, error) -> onServerThread(() -> complete(pending, selection, error)));
         } catch (RuntimeException error) {
             complete(pending, null, error);
         }
     }
 
-    private CompletableFuture<CloudflareClient.Selection> chooseModel(PluginConfig current, String question,
-                                                                     List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue,
-                                                                     JsonObject playerContext, ModelRoute route, BooleanSupplier canContinue) {
+    private CompletableFuture<CloudflareClient.Selection> chooseModel(PluginConfig current, CloudflareClient.Request request,
+                                                                      ModelRoute route, BooleanSupplier canContinue) {
         long start = System.nanoTime();
         long budget = TimeUnit.SECONDS.toNanos(current.cloudflare().timeoutSeconds());
         boolean independent = route == ModelRoute.AUTO && current.zai().available();
         if (route == ModelRoute.ZAI || (independent && !current.cloudflare().available())) {
-            return zaiClient.choose(current.zai(), current.prompt(), question, candidates, dialogue, playerContext, budget);
+            return zaiClient.choose(current.zai(), request, budget);
         }
-        var main = cloudflare.choose(current.cloudflare(), current.prompt(), question, candidates, dialogue, playerContext,
-            canContinue, independent);
+        var main = cloudflare.choose(current.cloudflare(), request, canContinue, independent);
         if (!independent) {
             return main;
         }
         return main.thenCompose(primary -> {
             long remaining = budget - (System.nanoTime() - start);
-            if (primary.id() != null || primary.fallback() || primary.failure() == CloudflareClient.Failure.LOCAL_LIMIT
+            if (!primary.ids().isEmpty() || primary.fallback() || primary.failure() == CloudflareClient.Failure.LOCAL_LIMIT
                 || remaining <= 0 || !canContinue.getAsBoolean()) {
                 return CompletableFuture.completedFuture(primary);
             }
-            return zaiClient.choose(current.zai(), current.prompt(), question, candidates, dialogue, playerContext, remaining)
-                .thenApply(reserve -> new CloudflareClient.Selection(reserve.id(), reserve.apiUsed(), reserve.failure(),
+            return zaiClient.choose(current.zai(), request, remaining)
+                .thenApply(reserve -> new CloudflareClient.Selection(reserve.ids(), reserve.apiUsed(), reserve.failure(),
                     primary.failure(), primary.apiUsed() || reserve.apiUsed(), true));
         });
     }
@@ -513,10 +542,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
         PluginConfig current = config;
         Question question = pending.question();
-        boolean continued = pending.dialogue() != null;
         if (current != pending.config()) {
+            Part submitted = pending.parts().stream().filter(part -> part.query() != null).findFirst().orElseThrow();
             result(sender, current, question, new Reply(current.message("answers.reloaded-during-request"), null,
-                ResolutionSource.RELOADED, true, continued, null, pending.candidates()));
+                ResolutionSource.RELOADED, true, submitted.query().dialogue() != null, null,
+                diagnosticCandidates(question, submitted.query().candidates())), 0, 1);
             return;
         }
         boolean zaiReply = selection != null ? selection.zai() : pending.route() == ModelRoute.ZAI;
@@ -529,58 +559,113 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         } else {
             lastCloudFailure = error != null ? errorFailure : selection.failure();
         }
-        if (error != null || selection.unavailable()) {
-            var failure = error != null ? errorFailure : selection.diagnosticFailure();
+        Instant time = Instant.now();
+        String world = world(sender);
+        var ids = selection == null ? List.<String>of().iterator() : selection.ids().iterator();
+        var failure = error != null ? errorFailure : selection.diagnosticFailure();
+        boolean multiple = pending.parts().size() > 1;
+        List<Part> replies = new ArrayList<>(pending.parts().size());
+        for (Part part : pending.parts()) {
+            Reply answer;
+            if (part.query() != null) {
+                String id = ids.hasNext() ? ids.next() : null;
+                answer = modelReply(current, part, id, selection, failure, world, time, multiple);
+            } else {
+                answer = part.reply();
+                String id = answer.id();
+                if (id != null && current.faq().sectionOf(id) != null && current.faq().find(id, world, time) == null) {
+                    answer = Reply.local(current.message("answers.part-unavailable"), null, ResolutionSource.UNAVAILABLE, false);
+                }
+            }
+            replies.add(Part.ready(part.question(), answer));
+        }
+        deliver(sender, current, question, replies, pending.moreParts(), time);
+    }
+
+    private Reply modelReply(PluginConfig current, Part part, String id, CloudflareClient.Selection selection,
+                             CloudflareClient.Failure failure, String world, Instant time, boolean multiple) {
+        Question question = part.question();
+        boolean continued = part.query().dialogue() != null;
+        List<String> candidates = diagnosticCandidates(question, part.query().candidates());
+        boolean usedApi = selection == null || selection.apiUsed();
+        if (selection == null || selection.unavailable()) {
             String key = switch (failure) {
                 case LOCAL_LIMIT, RATE_LIMIT, ZAI_RATE_LIMIT -> "answers.cloud-busy";
                 case QUOTA -> "answers.cloud-quota";
                 default -> "answers.unavailable";
             };
             ResolutionSource source = key.equals("answers.unavailable") ? ResolutionSource.UNAVAILABLE : ResolutionSource.LIMITED;
-            result(sender, current, question, new Reply(current.message(key), null, source,
-                error != null || selection.apiUsed(), continued, failure, pending.candidates()));
-            return;
+            return new Reply(current.message(multiple ? "answers.part-unavailable" : key), null, source, usedApi, continued, failure, candidates);
         }
-        Instant time = Instant.now();
-        String id = selection.id();
-        String answer = id == null ? null : readyReply(current, id, world(sender), time, question.key().question());
+        String answer = id == null ? null : readyReply(current, id, world, time, question.key().question());
         if (answer == null) {
-            result(sender, current, question, new Reply(current.message("answers.invalid-response"), id,
-                ResolutionSource.INVALID, true, continued, CloudflareClient.Failure.INVALID_REPLY, pending.candidates()));
-            return;
+            return new Reply(current.message(multiple ? "answers.part-unavailable" : "answers.invalid-response"), id,
+                ResolutionSource.INVALID, usedApi, continued, CloudflareClient.Failure.INVALID_REPLY, candidates);
         }
-        if (current.cacheSeconds() > 0 && pending.cacheable()) {
+        if (current.cacheSeconds() > 0 && part.cacheable()) {
             cache.put(question.key(), new CachedId(id, time.plusSeconds(current.cacheSeconds())));
             while (cache.size() > current.cacheLimit()) {
                 cache.pollFirstEntry();
             }
         }
-        ResolutionSource source = zaiReply ? ResolutionSource.ZAI
+        ResolutionSource source = selection.zai() ? ResolutionSource.ZAI
             : selection.fallback() ? ResolutionSource.FALLBACK : ResolutionSource.MODEL;
-        selected(sender, current, question, new Reply(answer, id, source, true, continued, selection.diagnosticFailure(),
-            pending.candidates()), time);
+        return new Reply(answer, id, source, usedApi, continued, failure, candidates);
     }
 
     private static List<String> diagnosticCandidates(Question question, List<Faq.Entry> candidates) {
         return question.test() ? candidates.stream().limit(3).map(Faq.Entry::id).toList() : List.of();
     }
 
-    private void selected(CommandSender sender, PluginConfig current, Question question, Reply reply, Instant time) {
+    private void deliver(CommandSender sender, PluginConfig current, Question question, List<Part> parts, boolean moreParts, Instant time) {
         String world = question.key().world();
-        if (!question.test() && !reply.apiUsed() && question.player() != null) {
+        if (!question.test() && question.player() != null && parts.stream().noneMatch(part -> part.reply().apiUsed())
+            && parts.stream().anyMatch(VanilaAiPlugin::selected)) {
             RequestSlot waiting = requests.get(question.player().toString());
             if (waiting != null && waiting.waiting && !waiting.test) {
                 waiting.superseded = true;
             }
         }
-        if (!question.test() && world.equals(world(sender))) {
-            Faq.Entry entry = current.faq().find(reply.id(), world, time);
-            history.remember(question.player(), question.previous(), world, question.text(), reply.id(), entry,
-                reply.historyUsed(), time, current.history());
+        if (!question.test() && current.history().enabled() && world.equals(world(sender))) {
+            var context = question.previous();
+            ConversationHistory.Dialogue clarification = null;
+            for (Part part : parts) {
+                var next = nextContext(current, part, context, time, parts.size() > 1);
+                if (next != context && next.awaitingClarification()) {
+                    clarification = next;
+                } else if (next != context && part.reply().historyUsed() && context == clarification) {
+                    clarification = null;
+                }
+                context = next;
+            }
+            history.remember(question.player(), question.previous(), clarification == null ? context : clarification);
         }
-        recordIfUnanswered(current, question, reply, time);
-        recordIfRefused(sender, current, question, reply, time);
-        result(sender, current, question, reply);
+        for (int index = 0; index < parts.size(); index++) {
+            Part part = parts.get(index);
+            recordIfUnanswered(current, part.question(), part.reply(), time);
+            recordIfRefused(sender, current, part.question(), part.reply(), time);
+            result(sender, current, part.question(), part.reply(), index, parts.size());
+        }
+        if (moreParts) {
+            sender.sendMessage(current.style().notice(current.message("answers.more-parts")));
+        }
+    }
+
+    private static boolean selected(Part part) {
+        return part.reply().id() != null && part.reply().source() != ResolutionSource.INVALID
+            && !QuestionText.incomplete(part.question().key().question());
+    }
+
+    private static ConversationHistory.Dialogue nextContext(PluginConfig current, Part part, ConversationHistory.Dialogue previous,
+                                                            Instant time, boolean multiple) {
+        if (!selected(part) || multiple && "NO_INFO".equals(part.reply().id())) {
+            return previous;
+        }
+        String world = part.question().key().world();
+        String id = part.reply().id();
+        var next = ConversationHistory.next(previous, world, part.question().text(), id,
+            current.faq().find(id, world, time), part.reply().historyUsed(), time, current.history());
+        return next == null ? previous : next;
     }
 
     private static String readyReply(PluginConfig current, String id, String world, Instant time, String normalized) {
@@ -602,7 +687,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         if (reply.historyUsed() && QuestionText.fragment(normalized)) {
             return;
         }
-        if (noInfo && !reply.historyUsed() && !QuestionText.namesGameSubject(normalized)
+        if (noInfo && !reply.historyUsed() && !QuestionText.namesGameSubject(normalized) && !QuestionText.projectOwner(normalized)
             && current.faq().candidates(normalized, world, time, 1).isEmpty()) {
             return;
         }
@@ -611,7 +696,8 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     private void recordIfRefused(CommandSender sender, PluginConfig current, Question question, Reply reply, Instant time) {
-        if (!current.audit().enabled() || refusedRequests == null || question.test() || !(sender instanceof Player player)) {
+        if (!current.audit().enabled() || refusedRequests == null || question.test() || reply.id() == null
+            || !(sender instanceof Player player)) {
             return;
         }
         RefusedRequests.Reason reason = RefusedRequests.Reason.fromReply(reply.id());
@@ -674,13 +760,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    private void result(CommandSender sender, PluginConfig current, Question question, Reply reply) {
+    private void result(CommandSender sender, PluginConfig current, Question question, Reply reply, int index, int count) {
         var style = current.style();
         if (!question.test()) {
-            sender.sendMessage(style.reply(reply.text(), current.message("menu.open-link-hover")));
+            String label = count == 1 ? "" : (index + 1) + ". ";
+            sender.sendMessage(style.reply(reply.text(), current.message("menu.open-link-hover"), label));
             return;
         }
-        sender.sendMessage(style.heading(current.message("admin.test-title")));
+        String suffix = count == 1 ? "" : " · " + (index + 1) + "/" + count;
+        sender.sendMessage(style.heading(current.message("admin.test-title") + suffix));
         sender.sendMessage(style.answer(reply.text(), current.message("menu.open-link-hover")));
         sender.sendMessage(style.text(current.message("admin.test-result",
             "source", current.message(reply.source().messageKey),
@@ -776,8 +864,14 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     private record Question(String text, CacheKey key, UUID player, ConversationHistory.Dialogue previous, boolean test, long started) {
     }
 
+    private record Part(Question question, Reply reply, CloudflareClient.Query query, boolean cacheable) {
+        static Part ready(Question question, Reply reply) {
+            return new Part(question, reply, null, false);
+        }
+    }
+
     private record Pending(CommandSender sender, PluginConfig config, String requester, RequestSlot slot, Question question,
-                           ConversationHistory.Dialogue dialogue, boolean cacheable, ModelRoute route, List<String> candidates) {
+                           List<Part> parts, boolean moreParts, ModelRoute route) {
     }
 
     private record Reply(String text, String id, ResolutionSource source, boolean apiUsed, boolean historyUsed,
