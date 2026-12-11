@@ -47,7 +47,7 @@ final class ConversationHistory {
         boolean keepPrevious = previous != null && time.isBefore(previous.expiresAt())
             && ((!topic.isEmpty() && topic.equals(previous.topic())) || continued && previous.topic().isEmpty());
         List<Turn> turns = keepPrevious ? new ArrayList<>(previous.turns()) : new ArrayList<>();
-        turns.add(new Turn(question, id));
+        turns.add(new Turn(RefusedRequests.safeText(question), id));
         int first = Math.max(0, turns.size() - settings.turns());
         return new Dialogue(world, topic, List.copyOf(turns.subList(first, turns.size())), time.plusSeconds(settings.idleMinutes() * 60L));
     }

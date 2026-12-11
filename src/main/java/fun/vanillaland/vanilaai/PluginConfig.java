@@ -9,6 +9,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -28,7 +31,7 @@ record PluginConfig(
     PublicFaq publicFaq,
     boolean fuzzyMatching, int pageSize, int unansweredLimit, int cacheSeconds, int cacheLimit,
     History history, boolean playerContextEnabled, Audit audit, Cloudflare cloudflare, Zai zai, ChatStyle style, Messages messages,
-    Faq faq, String prompt
+    Faq faq, String prompt, AiSchedule ai
 ) {
     static final String FAQ_PLACEHOLDER = "{{FAQ_ENTRIES_JSON}}";
     static final String CONVERSATION_PLACEHOLDER = "{{CONVERSATION_JSON}}";
@@ -40,7 +43,8 @@ record PluginConfig(
         "9fc8634e59166d30214f3ab01d20cb8f8a05eb316cf09f8fbf602235dde60fca",
         "b54e7df52772c50332afccde2c093d7b40eb149cf5d8df883979b420698cf071",
         "98559d8956535947c4fda79326fd9c6e01d619321058fa82a5fb76ced71b127c",
-        "0a653e82c1b47fdd1691007f4aaaa5182a4fa908cebbb9f3146bace952112668"
+        "0a653e82c1b47fdd1691007f4aaaa5182a4fa908cebbb9f3146bace952112668",
+        "2638a613928462139f44cc4d840ccefa033f3eac4ea32fd7a4efcecccdc6bcab"
     );
     private static final String FALLBACK_MODELS = "cloudflare.fallback.models";
     private static final List<Map<String, Object>> OLD_DEFAULT_RESERVES = List.of(
@@ -137,7 +141,8 @@ record PluginConfig(
             firstTrigger = firstTrigger.substring(1);
         }
 
-        for (String path : List.of("history", "player-context", "audit", "chat.public-faq", "cloudflare.fallback", "cloudflare.limits", "zai")) {
+        for (String path : List.of("history", "player-context", "audit", "chat.public-faq", "ai", "ai.schedule",
+            "cloudflare.fallback", "cloudflare.limits", "zai")) {
             if (settings.isSet(path) && !settings.isConfigurationSection(path)) {
                 throw new IllegalArgumentException(path + " должен быть разделом настроек");
             }
@@ -155,8 +160,56 @@ record PluginConfig(
             cloudflare(settings), zai(settings), new ChatStyle(
                 line(settings.get("style.title"), "style.title", 60),
                 color(settings, "style.gradient-start"), color(settings, "style.gradient-end")
-            ), messages, faq, prompt
+            ), messages, faq, prompt, readAi(settings)
         );
+    }
+
+    private static AiSchedule readAi(YamlConfiguration settings) {
+        String changed = optionalText(settings, "ai.changed-at");
+        try {
+            return new AiSchedule(bool(settings, "ai.enabled"), scheduleTime(settings, "ai.schedule.enable-at"),
+                scheduleTime(settings, "ai.schedule.disable-at"), changed.isEmpty() ? null : Instant.parse(changed));
+        } catch (DateTimeParseException exception) {
+            throw new IllegalArgumentException("ai.changed-at: требуется дата ISO 8601 или пустая строка");
+        }
+    }
+
+    private static LocalTime scheduleTime(YamlConfiguration settings, String key) {
+        String time = optionalText(settings, key);
+        if (time.isEmpty()) {
+            return null;
+        }
+        try {
+            return AiSchedule.parseTime(time);
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException(key + ": " + exception.getMessage());
+        }
+    }
+
+    private static String optionalText(YamlConfiguration settings, String key) {
+        if (!(settings.get(key) instanceof String value)) {
+            throw new IllegalArgumentException(key + " должен быть строкой");
+        }
+        return value.strip();
+    }
+
+    PluginConfig withAi(AiSchedule next) {
+        return new PluginConfig(chatTriggers, firstTrigger, questionLimit, publicFaq, fuzzyMatching, pageSize, unansweredLimit,
+            cacheSeconds, cacheLimit, history, playerContextEnabled, audit, cloudflare, zai, style, messages, faq, prompt, next);
+    }
+
+    static void saveAi(Path file, AiSchedule schedule) throws IOException {
+        var yaml = readYaml(file);
+        for (String path : List.of("ai", "ai.schedule")) {
+            if (yaml.isSet(path) && !yaml.isConfigurationSection(path)) {
+                throw new IllegalArgumentException(path + " должен быть разделом настроек");
+            }
+        }
+        yaml.set("ai.enabled", schedule.enabled());
+        yaml.set("ai.schedule.enable-at", schedule.enableAt() == null ? "" : schedule.enableAt().toString());
+        yaml.set("ai.schedule.disable-at", schedule.disableAt() == null ? "" : schedule.disableAt().toString());
+        yaml.set("ai.changed-at", schedule.changedAt() == null ? "" : schedule.changedAt().toString());
+        writeYaml(file, yaml);
     }
 
     private static boolean addMissingDefaults(ConfigurationSection yaml, ConfigurationSection defaults) {

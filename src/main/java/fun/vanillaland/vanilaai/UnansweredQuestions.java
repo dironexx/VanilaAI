@@ -32,8 +32,10 @@ final class UnansweredQuestions {
                 throw new IllegalArgumentException("unanswered.yml: неверная запись");
             }
             try {
-                entries.put(new Key(QuestionText.normalize(question), world),
-                    new Entry(question, world, count.longValue(), Instant.parse(time)));
+                String filtered = RefusedRequests.safeText(question);
+                var key = new Key(QuestionText.normalize(filtered), world);
+                dirty |= !question.equals(filtered) || entries.containsKey(key);
+                entries.merge(key, new Entry(filtered, world, count.longValue(), Instant.parse(time)), UnansweredQuestions::combine);
             } catch (DateTimeParseException exception) {
                 throw new IllegalArgumentException("unanswered.yml: недопустимое время записи");
             }
@@ -42,13 +44,17 @@ final class UnansweredQuestions {
     }
 
     void record(String question, String world, int limit, Instant time) {
-        var key = new Key(QuestionText.normalize(question), world);
-        Entry current = entries.get(key);
-        long count = current == null ? 1 : current.count() + 1;
-        String label = current == null ? question : current.question();
-        entries.put(key, new Entry(label, world, count, time));
+        String filtered = RefusedRequests.safeText(question);
+        var key = new Key(QuestionText.normalize(filtered), world);
+        entries.merge(key, new Entry(filtered, world, 1, time), UnansweredQuestions::combine);
         dirty = true;
         trim(limit);
+    }
+
+    private static Entry combine(Entry first, Entry second) {
+        long count = first.count() + Math.min(second.count(), Long.MAX_VALUE - first.count());
+        Instant time = first.lastSeen().isAfter(second.lastSeen()) ? first.lastSeen() : second.lastSeen();
+        return new Entry(first.question(), first.world(), count, time);
     }
 
     private void trim(int limit) {

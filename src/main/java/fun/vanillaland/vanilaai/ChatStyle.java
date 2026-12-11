@@ -9,6 +9,8 @@ import net.kyori.adventure.text.format.TextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 
 record ChatStyle(String title, TextColor start, TextColor end) {
+    static final int MESSAGE_LIMIT = 256;
+    private static final String OVERSIZE = "Ответ не помещается в одно сообщение чата.";
     private static final Pattern WEB_LINK = Pattern.compile("https://[^\\s]+[^\\s.,!?;:)]");
     private static final TextColor BODY = TextColor.color(0xDED6CF);
 
@@ -32,7 +34,8 @@ record ChatStyle(String title, TextColor start, TextColor end) {
     }
 
     Component notice(String message) {
-        return gradient(title + ": ").append(text(message));
+        String body = bounded(message, 0);
+        return prefix(body.length()).append(text(body));
     }
 
     Component helpLine(String line) {
@@ -44,7 +47,17 @@ record ChatStyle(String title, TextColor start, TextColor end) {
     }
 
     Component reply(String message, String linkHover, String label) {
-        return gradient(title + ": ").append(text(label)).append(answer(message, linkHover));
+        String body = bounded(message, label.length());
+        return prefix(label.length() + body.length()).append(text(label)).append(answer(body, linkHover));
+    }
+
+    private Component prefix(int bodyLength) {
+        // Префикс можно опустить, если иначе готовый ответ не поместится целиком.
+        return title.length() + 2 + bodyLength <= MESSAGE_LIMIT ? gradient(title + ": ") : Component.empty();
+    }
+
+    private static String bounded(String message, int labelLength) {
+        return message.length() + labelLength <= MESSAGE_LIMIT ? message : OVERSIZE;
     }
 
     Component link(String label, ClickEvent click, String hover) {
@@ -52,6 +65,7 @@ record ChatStyle(String title, TextColor start, TextColor end) {
     }
 
     Component answer(String value, String linkHover) {
+        value = bounded(value, 0);
         var matches = WEB_LINK.matcher(value);
         TextComponent.Builder builder = Component.text();
         int offset = 0;

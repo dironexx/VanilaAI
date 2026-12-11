@@ -5,6 +5,7 @@ import io.papermc.paper.event.player.AsyncChatEvent;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
@@ -34,11 +35,14 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     static final String USE_PERMISSION = "vanilaai.use";
     static final String ADMIN_PERMISSION = "vanilaai.admin";
     private static final int MAX_PARTS = 4;
+    private static final int WORDING_HISTORY_LIMIT = 1024;
+    private static final DateTimeFormatter MOSCOW_EVENT = DateTimeFormatter.ofPattern("dd.MM HH:mm", Locale.ROOT).withZone(AiSchedule.MOSCOW);
 
     private final Map<String, RequestSlot> requests = new HashMap<>();
     private final Map<UUID, Long> publicFaqReplies = new HashMap<>();
     private final Map<QuestionText.SmallTalk, Integer> smallTalkPosition = new EnumMap<>(QuestionText.SmallTalk.class);
     private final LinkedHashMap<CacheKey, CachedId> cache = new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<WordingKey, Integer> wordingPositions = new LinkedHashMap<>(16, 0.75f, true);
     private final ConversationHistory history = new ConversationHistory();
     private volatile PluginConfig config;
     private CloudflareClient cloudflare;
@@ -127,6 +131,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         publicFaqReplies.clear();
         smallTalkPosition.clear();
         cache.clear();
+        wordingPositions.clear();
         history.clear();
     }
 
@@ -195,7 +200,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var previous = history.current(id, world, time, current);
         // В историю попадает формулировка из FAQ, а не текст сообщения из общего чата.
         var question = new Question(entry.question(), new CacheKey(world, normalized), id, previous, false, now);
-        var reply = Reply.local(entry.answerFor(normalized), entry.id(), source, false);
+        var reply = faqReply(question, entry, source, false);
         deliver(player, current, question, List.of(Part.ready(question, reply)), false, time);
     }
 
@@ -248,12 +253,20 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         List<String> questions = current.faq().exact(normalized, world, time) != null ? List.of(question)
             : QuestionText.parts(question, phrase -> current.faq().exact(phrase, world, time) != null
                 || PlayerState.requested(phrase) != null || QuestionText.namedModQuestion(phrase) != null);
+        boolean split = questions.size() > 1;
+        if (split) {
+            Map<String, String> distinct = new LinkedHashMap<>();
+            for (String text : questions) {
+                distinct.putIfAbsent(lookupText(current, QuestionText.normalize(text), world, time), text);
+            }
+            questions = List.copyOf(distinct.values());
+        }
         boolean multiple = questions.size() > 1;
         boolean moreParts = questions.size() > MAX_PARTS;
         List<Part> parts = new ArrayList<>();
         var context = previous;
         for (String text : questions.subList(0, Math.min(MAX_PARTS, questions.size()))) {
-            Question partQuestion = multiple ? new Question(text, new CacheKey(world, lookupText(current, QuestionText.normalize(text), world, time)),
+            Question partQuestion = split ? new Question(text, new CacheKey(world, lookupText(current, QuestionText.normalize(text), world, time)),
                 player, context, test, started) : request;
             Part part = preparePart(current, partQuestion, inGame, time, multiple);
             parts.add(part);
@@ -298,7 +311,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
         String shortcut = QuestionText.readyReply(normalized);
         if (shortcut != null) {
-            return Reply.local(readyReply(current, shortcut, world, time, normalized), shortcut, ResolutionSource.READY, false);
+            return Reply.local(readyReply(current, question, shortcut, world, time), shortcut, ResolutionSource.READY, false);
         }
         String directQuestion = normalized.startsWith("а ") ? normalized.substring(2) : normalized;
         PlayerState.Detail detail = PlayerState.requested(directQuestion);
@@ -315,12 +328,12 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             exact = current.faq().exact(directQuestion, world, time);
         }
         if (exact != null) {
-            return Reply.local(exact.answerFor(normalized), exact.id(), ResolutionSource.EXACT, false);
+            return faqReply(question, exact, ResolutionSource.EXACT, false);
         }
         String modName = QuestionText.namedModQuestion(normalized);
         if (modName != null) {
             Faq.Entry mod = current.faq().exact(modName, world, time);
-            return mod != null && mod.isModRule() ? Reply.local(mod.answer(), mod.id(), ResolutionSource.EXACT, false)
+            return mod != null && mod.isModRule() ? faqReply(question, mod, ResolutionSource.EXACT, false)
                 : Reply.local(current.message("answers.unknown-mod"), "UNKNOWN_MOD", ResolutionSource.READY, false);
         }
         Reply caseAnswer = caseReply(current, question, time);
@@ -330,7 +343,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         var previous = question.previous();
         Faq.Entry followUp = previous == null ? null : current.faq().followUp(normalized, world, time, previous);
         if (followUp != null) {
-            return Reply.local(followUp.answerFor(normalized), followUp.id(), ResolutionSource.CONTEXT, true);
+            return faqReply(question, followUp, ResolutionSource.CONTEXT, true);
         }
         if (QuestionText.incomplete(normalized)) {
             return Reply.local(current.message("answers.incomplete-question"), "CLARIFY_CONTEXT", ResolutionSource.READY, false);
@@ -341,11 +354,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             && current.faq().supportsDurationFollowUp(previous.topic(), world, time);
         if (unspecifiedBuilding || fragment && !durationFollowUp) {
             String clarification = unspecifiedBuilding ? "CLARIFY" : "CLARIFY_CONTEXT";
-            return Reply.local(readyReply(current, clarification, world, time, normalized), clarification, ResolutionSource.READY, false);
+            return Reply.local(readyReply(current, question, clarification, world, time), clarification, ResolutionSource.READY, false);
         }
         Faq.Entry typo = current.fuzzyMatching() && !fragment ? current.faq().typo(normalized, world, time) : null;
         if (typo != null) {
-            return Reply.local(typo.answerFor(normalized), typo.id(), ResolutionSource.TYPO, false);
+            return faqReply(question, typo, ResolutionSource.TYPO, false);
         }
         return QuestionText.projectOwner(normalized)
             ? Reply.local(current.message("answers.project-owner-unknown"), "NO_INFO", ResolutionSource.READY, false) : null;
@@ -362,12 +375,15 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         int limit = current.cloudflare().candidates();
         var candidates = current.faq().candidates(normalized, world, time, limit);
         var dialogue = previous != null && previous.matches(normalized, candidates) ? previous : null;
+        if (!current.ai().enabledAt(time)) {
+            return Part.ready(question, aiDenied(current, question, candidates, false, time));
+        }
         JsonObject playerContext = current.playerContextEnabled() && current.modelAvailable() && player != null
             ? PlayerState.context(player, normalized) : new JsonObject();
         boolean cacheable = dialogue == null && !playerContext.has("position") && !playerContext.has("health");
         CachedId cached = cacheable ? cache.get(question.key()) : null;
         if (cached != null) {
-            String answer = time.isBefore(cached.until()) ? readyReply(current, cached.id(), world, time, normalized) : null;
+            String answer = time.isBefore(cached.until()) ? readyReply(current, question, cached.id(), world, time) : null;
             if (answer != null) {
                 return Part.ready(question, Reply.local(answer, cached.id(), ResolutionSource.CACHE, false));
             }
@@ -408,12 +424,45 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             return null;
         }
         ResolutionSource source = match.continued() ? ResolutionSource.CONTEXT : ResolutionSource.READY;
-        return Reply.local(entry.answerFor(match.intent(), match.amount()), entry.id(), source, match.continued());
+        return Reply.local(wording(question, entry.id(), entry.answersFor(match.intent(), match.amount())), entry.id(), source, match.continued());
     }
 
     void apiStatus(CommandSender sender) {
+        aiStatus(sender);
         cloudflareStatus(sender);
         zaiStatus(sender);
+    }
+
+    void aiStatus(CommandSender sender) {
+        PluginConfig current = config;
+        AiSchedule schedule = current.ai();
+        Instant time = Instant.now();
+        Instant next = schedule.nextEvent(time);
+        String empty = current.message("admin.test-empty");
+        notice(sender, "admin.ai-status", "state", current.message(schedule.enabledAt(time) ? "admin.ai-on" : "admin.ai-off"),
+            "on", schedule.enableAt() == null ? empty : schedule.enableAt().toString(),
+            "off", schedule.disableAt() == null ? empty : schedule.disableAt().toString(),
+            "next", next == null ? empty : MOSCOW_EVENT.format(next));
+    }
+
+    void updateAi(CommandSender sender, AiSchedule schedule) {
+        try {
+            PluginConfig.saveAi(getDataFolder().toPath().resolve("config.yml"), schedule);
+        } catch (IOException exception) {
+            notice(sender, "admin.ai-save-failed");
+            getLogger().warning("Не удалось сохранить расписание ИИ в config.yml: " + exception.getClass().getSimpleName());
+            return;
+        }
+        AiSchedule before = config.ai();
+        Instant now = Instant.now();
+        for (RequestSlot slot : requests.values()) {
+            if (slot.waiting && (!schedule.enabledAt(now) || !before.permits(slot.requestedAt, now))) {
+                slot.aiStopped = true;
+            }
+        }
+        config = config.withAi(schedule);
+        cache.clear();
+        aiStatus(sender);
     }
 
     private void cloudflareStatus(CommandSender sender) {
@@ -461,6 +510,10 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     void checkCloudflare(CommandSender sender) {
+        if (!config.ai().enabledAt(Instant.now())) {
+            notice(sender, "answers.ai-disabled");
+            return;
+        }
         if (!config.cloudflare().available()) {
             cloudflareStatus(sender);
             return;
@@ -469,6 +522,10 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     void checkZai(CommandSender sender) {
+        if (!config.ai().enabledAt(Instant.now())) {
+            notice(sender, "answers.ai-disabled");
+            return;
+        }
         if (!config.zai().available()) {
             zaiStatus(sender);
             return;
@@ -490,6 +547,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     private void askModel(CommandSender sender, PluginConfig current, Question question, List<Part> parts, boolean moreParts, ModelRoute route) {
+        Instant requestedAt = Instant.now();
+        if (!current.ai().enabledAt(requestedAt)) {
+            denyModelParts(sender, current, question, parts, moreParts, false, requestedAt);
+            return;
+        }
         String requester = question.player() == null ? "console:" + sender.getName() : question.player().toString();
         long now = System.nanoTime();
         long cooldown = TimeUnit.SECONDS.toNanos(current.cloudflare().cooldownSeconds());
@@ -509,13 +571,14 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             return;
         }
 
-        var slot = new RequestSlot(now, question.test());
+        var slot = new RequestSlot(now, requestedAt, question.test());
         var pending = new Pending(sender, current, requester, slot, question, parts, moreParts, route);
         requests.put(requester, slot);
         try {
             var queries = parts.stream().filter(part -> part.query() != null).map(Part::query).toList();
             var modelRequest = CloudflareClient.prepare(current.prompt(), queries);
-            chooseModel(current, modelRequest, route, () -> !slot.superseded && isEnabled() && config == current)
+            chooseModel(current, modelRequest, route, () -> !slot.superseded && isEnabled() && config.faq() == current.faq()
+                && modelPermitted(slot, Instant.now()))
                 .whenComplete((selection, error) -> onServerThread(() -> complete(pending, selection, error)));
         } catch (RuntimeException error) {
             complete(pending, null, error);
@@ -523,7 +586,11 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
     }
 
     private CompletableFuture<CloudflareClient.Selection> chooseModel(PluginConfig current, CloudflareClient.Request request,
-                                                                      ModelRoute route, BooleanSupplier canContinue) {
+                                                                       ModelRoute route, BooleanSupplier canContinue) {
+        if (!canContinue.getAsBoolean()) {
+            return CompletableFuture.completedFuture(new CloudflareClient.Selection(List.of(), false,
+                CloudflareClient.Failure.AI_DISABLED, null, false));
+        }
         long start = System.nanoTime();
         long budget = TimeUnit.SECONDS.toNanos(current.cloudflare().timeoutSeconds());
         boolean independent = route == ModelRoute.AUTO && current.zai().available();
@@ -561,11 +628,16 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         }
         PluginConfig current = config;
         Question question = pending.question();
-        if (current != pending.config()) {
+        if (current.faq() != pending.config().faq()) {
             Part submitted = pending.parts().stream().filter(part -> part.query() != null).findFirst().orElseThrow();
             result(sender, current, question, new Reply(current.message("answers.reloaded-during-request"), null,
                 ResolutionSource.RELOADED, true, submitted.query().dialogue() != null, null,
                 diagnosticCandidates(question, submitted.query().candidates())), 0, 1);
+            return;
+        }
+        Instant time = Instant.now();
+        if (!modelPermitted(slot, time) || selection != null && selection.failure() == CloudflareClient.Failure.AI_DISABLED) {
+            denyModelParts(sender, current, question, pending.parts(), pending.moreParts(), selection != null && selection.apiUsed(), time);
             return;
         }
         boolean zaiReply = selection != null ? selection.zai() : pending.route() == ModelRoute.ZAI;
@@ -578,7 +650,6 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         } else {
             lastCloudFailure = error != null ? errorFailure : selection.failure();
         }
-        Instant time = Instant.now();
         String world = world(sender);
         var ids = selection == null ? List.<String>of().iterator() : selection.ids().iterator();
         var failure = error != null ? errorFailure : selection.diagnosticFailure();
@@ -588,17 +659,46 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             Reply answer;
             if (part.query() != null) {
                 String id = ids.hasNext() ? ids.next() : "";
-                answer = modelReply(current, part, id.isEmpty() ? null : id, selection, failure, world, time, multiple);
+                answer = world.equals(question.key().world())
+                    ? modelReply(current, part, id.isEmpty() ? null : id, selection, failure, world, time, multiple)
+                    : new Reply(current.message("answers.world-changed"), null, ResolutionSource.WORLD_CHANGED,
+                        selection != null && selection.apiUsed(), false, null, diagnosticCandidates(part.question(), part.query().candidates()));
             } else {
-                answer = part.reply();
-                String id = answer.id();
-                if (id != null && current.faq().sectionOf(id) != null && current.faq().find(id, world, time) == null) {
-                    answer = Reply.local(current.message("answers.part-unavailable"), null, ResolutionSource.UNAVAILABLE, false);
-                }
+                answer = readyInWorld(current, part, world, time);
             }
             replies.add(Part.ready(part.question(), answer));
         }
         deliver(sender, current, question, replies, pending.moreParts(), time);
+    }
+
+    private boolean modelPermitted(RequestSlot slot, Instant now) {
+        return !slot.aiStopped && config.ai().permits(slot.requestedAt, now);
+    }
+
+    private void denyModelParts(CommandSender sender, PluginConfig current, Question question, List<Part> parts,
+                                boolean moreParts, boolean usedApi, Instant time) {
+        String world = world(sender);
+        var replies = parts.stream().map(part -> Part.ready(part.question(), part.query() == null
+            ? readyInWorld(current, part, world, time) : aiDenied(current, part.question(), part.query().candidates(), usedApi, time))).toList();
+        deliver(sender, current, question, replies, moreParts, time);
+    }
+
+    private static Reply aiDenied(PluginConfig current, Question question, List<Faq.Entry> candidates, boolean usedApi, Instant time) {
+        String key = current.ai().enabledAt(time) ? "answers.ai-interrupted" : "answers.ai-disabled";
+        return new Reply(current.message(key), null, ResolutionSource.AI_DISABLED, usedApi, false,
+            CloudflareClient.Failure.AI_DISABLED, diagnosticCandidates(question, candidates));
+    }
+
+    private static Reply readyInWorld(PluginConfig current, Part part, String world, Instant time) {
+        Reply answer = part.reply();
+        String id = answer.id();
+        if (id != null && id.startsWith("PLAYER_") && !world.equals(part.question().key().world())) {
+            return Reply.local(current.message("answers.world-changed"), null, ResolutionSource.WORLD_CHANGED, false);
+        }
+        if (id != null && current.faq().sectionOf(id) != null && current.faq().find(id, world, time) == null) {
+            return Reply.local(current.message("answers.part-unavailable"), null, ResolutionSource.UNAVAILABLE, false);
+        }
+        return answer;
     }
 
     private Reply modelReply(PluginConfig current, Part part, String id, CloudflareClient.Selection selection,
@@ -616,7 +716,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             ResolutionSource source = key.equals("answers.unavailable") ? ResolutionSource.UNAVAILABLE : ResolutionSource.LIMITED;
             return new Reply(current.message(multiple ? "answers.part-unavailable" : key), null, source, usedApi, continued, failure, candidates);
         }
-        String answer = id == null ? null : readyReply(current, id, world, time, question.key().question());
+        String answer = id == null ? null : readyReply(current, question, id, world, time);
         if (answer == null) {
             return new Reply(current.message(multiple ? "answers.part-unavailable" : "answers.invalid-response"), id,
                 ResolutionSource.INVALID, usedApi, continued, CloudflareClient.Failure.INVALID_REPLY, candidates);
@@ -687,13 +787,31 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         return next == null ? previous : next;
     }
 
-    private static String readyReply(PluginConfig current, String id, String world, Instant time, String normalized) {
+    private Reply faqReply(Question question, Faq.Entry entry, ResolutionSource source, boolean historyUsed) {
+        return Reply.local(wording(question, entry.id(), entry.answersFor(question.key().question())), entry.id(), source, historyUsed);
+    }
+
+    private String wording(Question question, String id, List<String> options) {
+        String first = options.getFirst();
+        if (options.size() == 1 || question.player() == null || question.test()) {
+            return first;
+        }
+        var key = new WordingKey(question.player(), question.key().world(), id, first);
+        int position = wordingPositions.getOrDefault(key, 0) % options.size();
+        wordingPositions.put(key, (position + 1) % options.size());
+        if (wordingPositions.size() > WORDING_HISTORY_LIMIT) {
+            wordingPositions.pollFirstEntry();
+        }
+        return options.get(position);
+    }
+
+    private String readyReply(PluginConfig current, Question question, String id, String world, Instant time) {
         String messageKey = CloudflareClient.SPECIAL_REPLIES.get(id);
         if (messageKey != null) {
             return current.message(messageKey);
         }
         Faq.Entry entry = current.faq().find(id, world, time);
-        return entry == null ? null : entry.answerFor(normalized);
+        return entry == null ? null : wording(question, id, entry.answersFor(question.key().question()));
     }
 
     private void recordIfUnanswered(PluginConfig current, Question question, Reply reply, Instant time) {
@@ -769,6 +887,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
             PluginConfig loaded = PluginConfig.load(getDataFolder().toPath());
             config = loaded;
             cache.clear();
+            wordingPositions.clear();
             history.clear();
             cloudflare.resetBackups();
             lastCloudFailure = null;
@@ -851,7 +970,7 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
         FALLBACK("admin.source-fallback"), ZAI("admin.source-zai"),
         CONTEXT("admin.source-context"), READY("admin.source-ready"),
         UNAVAILABLE("admin.source-unavailable"), INVALID("admin.source-invalid"), LIMITED("admin.source-limited"),
-        RELOADED("admin.source-reloaded");
+        RELOADED("admin.source-reloaded"), AI_DISABLED("admin.source-ai-disabled"), WORLD_CHANGED("admin.source-world-changed");
 
         private final String messageKey;
 
@@ -864,17 +983,23 @@ public final class VanilaAiPlugin extends JavaPlugin implements Listener {
 
     private static final class RequestSlot {
         private final long started;
+        private final Instant requestedAt;
         private final boolean test;
         private boolean waiting = true;
         private volatile boolean superseded;
+        private volatile boolean aiStopped;
 
-        private RequestSlot(long started, boolean test) {
+        private RequestSlot(long started, Instant requestedAt, boolean test) {
             this.started = started;
+            this.requestedAt = requestedAt;
             this.test = test;
         }
     }
 
     private record CacheKey(String world, String question) {
+    }
+
+    private record WordingKey(UUID player, String world, String id, String firstAnswer) {
     }
 
     private record CachedId(String id, Instant until) {

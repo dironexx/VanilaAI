@@ -385,6 +385,9 @@ final class CloudflareClient {
     }
 
     record Query(String question, List<Faq.Entry> candidates, ConversationHistory.Dialogue dialogue, JsonObject playerContext) {
+        Query {
+            question = RefusedRequests.safeText(question);
+        }
     }
 
     record Request(JsonArray messages, List<Set<String>> allowed) {
@@ -407,7 +410,7 @@ final class CloudflareClient {
         INVALID_REPLY("admin.test-failure-id"), TIMEOUT("admin.test-failure-timeout"),
         QUOTA("admin.test-failure-quota"), MODEL_UNAVAILABLE("admin.test-failure-unavailable"),
         UNAVAILABLE("admin.test-failure-unavailable"), NOT_CONFIGURED("admin.test-failure-config"),
-        AUTHORIZATION("admin.test-failure-auth"), NETWORK("admin.test-failure-network"),
+        AUTHORIZATION("admin.test-failure-auth"), NETWORK("admin.test-failure-network"), AI_DISABLED("admin.test-failure-ai-disabled"),
         RATE_LIMIT("admin.test-failure-rate"), LOCAL_LIMIT("admin.test-failure-local-limit"),
         ZAI_UNAVAILABLE("admin.test-failure-zai-unavailable"), ZAI_TIMEOUT("admin.test-failure-zai-timeout"),
         ZAI_AUTHORIZATION("admin.test-failure-zai-auth"), ZAI_NETWORK("admin.test-failure-zai-network"),

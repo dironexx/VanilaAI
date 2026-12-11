@@ -17,7 +17,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabExecutor;
 
 final class FaqCommand implements TabExecutor {
-    private static final List<String> ADMIN_COMMANDS = List.of("status", "check", "reload", "test", "unanswered", "attempts");
+    private static final List<String> ADMIN_COMMANDS = List.of("status", "ai", "check", "reload", "test", "unanswered", "attempts");
     private static final String FAQ_ROUTE = "/vanilaai faq";
     private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("dd.MM HH:mm 'UTC'", Locale.ROOT)
         .withZone(ZoneOffset.UTC);
@@ -60,6 +60,7 @@ final class FaqCommand implements TabExecutor {
             case "section" -> section(sender, config, args);
             case "show" -> show(sender, config, args);
             case "status" -> plugin.apiStatus(sender);
+            case "ai" -> ai(sender, config.ai(), args);
             case "check" -> {
                 if (args.length == 1 || (args.length == 2 && args[1].equalsIgnoreCase("cloudflare"))) {
                     plugin.checkCloudflare(sender);
@@ -84,15 +85,73 @@ final class FaqCommand implements TabExecutor {
     }
 
     List<String> completeAdmin(CommandSender sender, String[] args) {
-        if (args.length == 2 && sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION) && args[0].equalsIgnoreCase("check")) {
-            String search = args[1].toLowerCase(Locale.ROOT);
-            return List.of("cloudflare", "zai").stream().filter(option -> option.startsWith(search)).toList();
+        if (!sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION)) {
+            return List.of();
         }
-        if (args.length != 1 || !sender.hasPermission(VanilaAiPlugin.ADMIN_PERMISSION)) {
+        if (args.length == 2 && args[0].equalsIgnoreCase("check")) {
+            return matching(List.of("cloudflare", "zai"), args[1]);
+        }
+        if (args.length >= 2 && args[0].equalsIgnoreCase("ai")) {
+            if (args.length == 2) {
+                return matching(List.of("status", "on", "off", "schedule"), args[1]);
+            }
+            if (args[1].equalsIgnoreCase("schedule")) {
+                if (args.length == 3) {
+                    return matching(List.of("on", "off", "clear"), args[2]);
+                }
+                if (args.length == 4 && args[2].equalsIgnoreCase("clear")) {
+                    return matching(List.of("on", "off"), args[3]);
+                }
+            }
+            return List.of();
+        }
+        if (args.length != 1) {
             return List.of();
         }
         String search = args[0].toLowerCase(Locale.ROOT);
         return Stream.concat(Stream.of("help"), ADMIN_COMMANDS.stream()).filter(option -> option.startsWith(search)).toList();
+    }
+
+    private static List<String> matching(List<String> options, String input) {
+        String prefix = input.toLowerCase(Locale.ROOT);
+        return options.stream().filter(option -> option.startsWith(prefix)).toList();
+    }
+
+    private void ai(CommandSender sender, AiSchedule schedule, String[] args) {
+        String action = args.length < 2 ? "status" : args[1].toLowerCase(Locale.ROOT);
+        Instant now = Instant.now();
+        try {
+            if (action.equals("status") && args.length <= 2) {
+                plugin.aiStatus(sender);
+            } else if (args.length == 2 && (action.equals("on") || action.equals("off"))) {
+                plugin.updateAi(sender, schedule.withEnabled(action.equals("on"), now));
+            } else if (action.equals("schedule") && args.length >= 3 && args.length <= 4) {
+                aiSchedule(sender, schedule, args, now);
+            } else {
+                plugin.notice(sender, "admin.ai-usage");
+            }
+        } catch (IllegalArgumentException exception) {
+            plugin.notice(sender, "admin.ai-invalid", "error", exception.getMessage());
+        }
+    }
+
+    private void aiSchedule(CommandSender sender, AiSchedule schedule, String[] args, Instant now) {
+        var on = schedule.enableAt();
+        var off = schedule.disableAt();
+        String change = args[2].toLowerCase(Locale.ROOT);
+        String value = args.length == 4 ? args[3].toLowerCase(Locale.ROOT) : "";
+        if (change.equals("clear") && (args.length == 3 || value.equals("on") || value.equals("off"))) {
+            on = value.equals("off") ? on : null;
+            off = value.equals("on") ? off : null;
+        } else if (change.equals("on") && args.length == 4) {
+            on = AiSchedule.parseTime(value);
+        } else if (change.equals("off") && args.length == 4) {
+            off = AiSchedule.parseTime(value);
+        } else {
+            plugin.notice(sender, "admin.ai-usage");
+            return;
+        }
+        plugin.updateAi(sender, schedule.withTimes(on, off, now));
     }
 
     List<String> completeFaq(CommandSender sender, String[] args) {

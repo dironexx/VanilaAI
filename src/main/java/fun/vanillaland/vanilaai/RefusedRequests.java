@@ -68,7 +68,7 @@ final class RefusedRequests {
         }
     }
 
-    private static String safeText(String question) {
+    static String safeText(String question) {
         String filtered = TOKENS.matcher(question).replaceAll("<скрыто>");
         return CREDENTIAL_FIELDS.matcher(filtered).replaceAll("$1<скрыто>").replaceAll("\\p{Cntrl}+", " ").strip();
     }

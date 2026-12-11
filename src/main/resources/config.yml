@@ -37,6 +37,16 @@ audit:
   enabled: true
   max-entries: 200
 
+ai:
+  # Общий доступ к Cloudflare и Z.AI. Локальный FAQ работает независимо.
+  enabled: true
+  schedule:
+    # Ежедневное расписание по Москве. Пустая строка отключает событие.
+    enable-at: ''
+    disable-at: ''
+  # Команды обновляют эту отметку, чтобы текущее состояние действовало до следующего события.
+  changed-at: ''
+
 cloudflare:
   enabled: true
   # Если поле пустое, используется CLOUDFLARE_ACCOUNT_ID из окружения.
